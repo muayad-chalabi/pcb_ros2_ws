@@ -8,7 +8,7 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     ip_arg = DeclareLaunchArgument(
         'ip',
-        default_value='127.0.0.1',
+        default_value='172.31.1.250',
         description='IP address of the gripper'
     )
     
@@ -39,22 +39,21 @@ def generate_launch_description():
         output='screen'
     )
     
-#    fri_node = Node(
-#        package='wpg_fri',
-#        executable='fri_node',
-#        name='fri_node',
-#        output='screen',
-#        parameters=[
-#            {'lbr_ver': 'iiwa14'},
-#            {'hostname': ''},  # Empty = auto-discover
-#            {'port': 30200}
-#        ]
-#    )
+    fri_node = Node(
+        package='wpg_fri',
+        executable='fri_node',
+        name='fri_node',
+        output='screen',
+        parameters=[
+            {'lbr_ver': 'iiwa14'},
+            {'port': 30200}
+        ]
+    )
 
     return LaunchDescription([
         ip_arg,
         port_arg,
         driver_launch,
         state_machine_node,
-        #fri_node
+        fri_node
     ])

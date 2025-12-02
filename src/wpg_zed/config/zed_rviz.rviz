@@ -1,0 +1,38 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Reference Frame: world
+      Plane Cell Count: 20
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Show Axes: true
+      Show Names: true
+    - Class: rviz_default_plugins/Camera
+      Name: Camera Image
+      Topic:
+        Value: /zed/left/image_raw
+    - Class: rviz_default_plugins/PointCloud2
+      Name: ZED Point Cloud
+      Topic:
+        Value: /zed/point_cloud
+      Color Transformer: RGB8
+      Size (Pixels): 3
+      Style: Points
+  Global Options:
+    Fixed Frame: world
+  Views:
+    - Class: rviz_default_plugins/Orbit
+      Distance: 2.0
+      Focal Point:
+        X: 0.0
+        Y: 0.0
+        Z: 0.0
+      Name: Orbit View
+      Pitch: 0.5
+      Yaw: 0.5

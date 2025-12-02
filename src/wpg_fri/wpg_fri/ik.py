@@ -1,5 +1,5 @@
 import optas
-from robot import load_robot
+from wpg_fri.robot import load_robot
 
 
 class IK:
@@ -72,7 +72,7 @@ class IK:
 
         # Setup solver
         opt = builder.build()
-        self.solver = optas.CasADiSolver(opt).setup("qpoases")
+        self.solver = optas.CasADiSolver(opt).setup("qpoases", solver_options={'printLevel': 'none'})
         self.solution = None
 
     def __call__(self, qc, vg, dt):

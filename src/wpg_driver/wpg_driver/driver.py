@@ -62,7 +62,10 @@ class WPGDriver(Node):
             self.get_logger().debug(f'Received: {response}')
             
             if "ERR" in response:
-                self.get_logger().warn(f'Gripper Error: {response}')
+                if "ERR 21" in response:
+                    self.get_logger().debug(f'Gripper busy/ignored (ERR 21): {response}')
+                else:
+                    self.get_logger().warn(f'Gripper Error: {response}')
                 # Attempt recovery if needed, similar to original script
                 # self.sock.send(b"DISABLE(0)\r\n")
                 # self.sock.send(b"ENABLE(0)\r\n")
@@ -193,16 +196,25 @@ class WPGDriver(Node):
         # Read values
         # 0: Pos, 1: Speed, 2: Force
         pos_resp = self.send_command("VALUE[0][0]?")
+        speed_resp = self.send_command("VALUE[0][1]?")
         force_resp = self.send_command("VALUE[0][2]?")
+        state_resp = self.send_command("DEVSTATE[0]")
         
         # Parse responses (format: "VALUE[0][0]=<val>")
         try:
             if "VALUE" in pos_resp:
                 response.position = float(pos_resp.split('=')[1]) / 1000.0
+            if "VALUE" in speed_resp:
+                response.speed = float(speed_resp.split('=')[1]) / 1000.0
             if "VALUE" in force_resp:
-                response.force = float(force_resp.split('=')[1]) / 1000.0 # Force scaling might be different, but let's assume consistent
+                response.force = float(force_resp.split('=')[1]) / 1000.0 
             
-            response.status = "OK"
+            # Parse state (format: "DEVSTATE[0]=<val>")
+            dev_state = "UNKNOWN"
+            if "DEVSTATE" in state_resp:
+                dev_state = state_resp.split('=')[1]
+            
+            response.status = f"OK; State: {dev_state}"
         except Exception as e:
             response.status = f"Parse Error: {e}"
             

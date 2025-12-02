@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""YOLO Detection Node Wrapper"""
+from wpg_zed.yolo_detection_node import main
+import sys
+
+if __name__ == '__main__':
+    sys.exit(main())

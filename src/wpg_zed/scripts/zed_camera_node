@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""ZED Camera Node Wrapper"""
+from wpg_zed.zed_camera_node import main
+import sys
+
+if __name__ == '__main__':
+    sys.exit(main())
