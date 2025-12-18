@@ -10,7 +10,7 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/launch', ['launch/system.launch.py']),
+        ('share/' + package_name + '/launch', ['launch/system.launch.py', 'launch/camera_system.launch.py']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -22,6 +22,7 @@ setup(
     entry_points={
         'console_scripts': [
             'state_machine = wpg_control.state_machine:main',
+            'camera_state_machine = wpg_control.camera_state_machine:main',
         ],
     },
 )

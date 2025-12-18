@@ -1,6 +1,7 @@
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
+from geometry_msgs.msg import Pose
 import pyfri as fri
 import numpy as np
 import sys
@@ -27,12 +28,12 @@ class FRINode(Node):
         self.port = self.get_parameter('port').get_parameter_value().integer_value
         self.lbr_ver = self.get_parameter('lbr_ver').get_parameter_value().string_value
         
-        # State subscription
-        self.z_state = "p1-NEUTRAL"
+        # Target pose subscription
+        self.target_pose = None
         self.subscription = self.create_subscription(
-            String,
-            '/wpg/z_state',
-            self.z_state_callback,
+            Pose,
+            '/target_pos',
+            self.target_pose_callback,
             10)
         
         # Publisher for position reached status
@@ -54,12 +55,9 @@ class FRINode(Node):
             
         self.fri_running = False
 
-    def z_state_callback(self, msg):
-        if self.z_state != msg.data:
-            self.z_state = msg.data
-            self.get_logger().info(f'Received Z-State: {self.z_state}')
-        else:
-            self.get_logger().debug(f'Received Z-State: {self.z_state}')
+    def target_pose_callback(self, msg):
+        self.target_pose = msg
+        self.get_logger().info(f'Received target pose: x={msg.position.x:.3f}, y={msg.position.y:.3f}, z={msg.position.z:.3f}')
         
     def run_fri_loop(self):
         """Run FRI loop in separate thread"""
@@ -99,6 +97,12 @@ class FRIClient(fri.LBRClient):
         self.initial_p_z = None
         self.initial_x = None
         self.initial_y = None
+        
+        # Track computed absolute target from relative poses
+        self.computed_target_x = None
+        self.computed_target_y = None
+        self.computed_target_z = None
+        self.last_relative_pose_id = None  # Track when new relative pose arrives
 
     def monitor(self):
         pass
@@ -129,35 +133,6 @@ class FRIClient(fri.LBRClient):
             if self.q is None:
                  self.q = self.robotState().getIpoJointPosition()
             
-            # Define full pose targets for each state
-            # Format: [x, y, z, roll, pitch, yaw] in meters and radians
-            # Tool frame: 'WPG_plus_ZED', TCP: 'TCP/zero_at_ground', base: 'world'
-            pose_targets = {
-                "p1-DOWN": {
-                    "position": [-0.300, None, 0.250],  # None means keep current/initial
-                    "orientation": [None, None, None]  # None means keep current/initial
-                },
-                "p1-NEUTRAL": {
-                    "position": [-0.300, None, 0.350],
-                    "orientation": [None, None, None]
-                },
-                "p1-UP": {
-                    "position": [-0.300, None, 0.450],
-                    "orientation": [None, None, None]
-                },
-                "p2-DOWN": {
-                    "position": [-0.050, None, 0.250],  # None means keep current/initial
-                    "orientation": [None, None, None]  # None means keep current/initial
-                },
-                "p2-NEUTRAL": {
-                    "position": [-0.050, None, 0.350],
-                    "orientation": [None, None, None]
-                },
-                "p2-UP": {
-                    "position": [-0.050, None, 0.450],
-                    "orientation": [None, None, None]
-                }
-            }
             
             # Cartesian safety limits (in meters)
             cartesian_limits = {
@@ -188,14 +163,53 @@ class FRIClient(fri.LBRClient):
                 self.robotCommand().setJointPosition(self.q.astype(np.float32))
                 return
             
-            # Get target pose for current state
-            state_config = pose_targets.get(self.node.z_state, pose_targets["p1-NEUTRAL"])
             
-            # Build target position (use initial values for None entries)
-            # Note: initial values are guaranteed to be set by this point
-            target_x = state_config["position"][0] if state_config["position"][0] is not None else self.initial_x
-            target_y = state_config["position"][1] if state_config["position"][1] is not None else self.initial_y
-            target_z = state_config["position"][2] if state_config["position"][2] is not None else self.initial_p_z
+            # Get target pose from subscription
+            # If no target pose received yet, hold current position
+            if self.node.target_pose is None:
+                self.robotCommand().setJointPosition(self.q.astype(np.float32))
+                return
+            
+            # Extract target position from Pose message
+            # Check for NaN sentinel values (means "stay at current position")
+            target_x_raw = self.node.target_pose.position.x
+            target_y_raw = self.node.target_pose.position.y
+            target_z_raw = self.node.target_pose.position.z
+            
+            # If any position is NaN, stay at current position
+            if math.isnan(target_x_raw) or math.isnan(target_y_raw) or math.isnan(target_z_raw):
+                self.node.get_logger().debug('Received sentinel pose (NaN) - staying at current position')
+                self.robotCommand().setJointPosition(self.q.astype(np.float32))
+                return
+            
+            # Check for relative offset mode (orientation.w = -1.0)
+            # In this mode, the position values are deltas to add to current position
+            is_relative_mode = (self.node.target_pose.orientation.w == -1.0)
+            
+            if is_relative_mode:
+                # Create a unique ID for this pose (using the delta values as fingerprint)
+                current_pose_id = (target_x_raw, target_y_raw, target_z_raw)
+                
+                # Check if this is a NEW relative pose (different from last one)
+                if current_pose_id != self.last_relative_pose_id:
+                    # New plane detected! Compute absolute target from current position + delta
+                    self.computed_target_x = current_x + target_x_raw
+                    self.computed_target_y = current_y + target_y_raw
+                    # Z=0 means maintain current Z even in relative mode
+                    self.computed_target_z = current_z + target_z_raw if target_z_raw != 0.0 else current_z
+                    self.last_relative_pose_id = current_pose_id
+                    self.node.get_logger().info(f'New plane detected! Computed absolute target: x={self.computed_target_x:.3f}, y={self.computed_target_y:.3f}, z={self.computed_target_z:.3f}')
+                
+                # Use the cached computed target (doesn't change as robot moves)
+                target_x = self.computed_target_x
+                target_y = self.computed_target_y
+                target_z = self.computed_target_z
+            else:
+                # Absolute mode: use position directly
+                target_x = target_x_raw
+                target_y = target_y_raw
+                # Z=0 is treated as sentinel value meaning "maintain current Z"
+                target_z = target_z_raw if target_z_raw != 0.0 else current_z
             
             # Store original targets before clamping for limit violation check
             original_x, original_y, original_z = target_x, target_y, target_z
@@ -218,14 +232,9 @@ class FRIClient(fri.LBRClient):
             position_tolerance = 0.002  # 2mm
             position_error = np.sqrt(error_x**2 + error_y**2 + error_z**2)
             
+            # Position reached check (could be used for future feedback)
             if position_error < position_tolerance:
-                # Position reached - publish status
-                if not hasattr(self, '_last_reached_state') or self._last_reached_state != self.node.z_state:
-                    msg = String()
-                    msg.data = self.node.z_state
-                    self.node.position_reached_pub.publish(msg)
-                    self._last_reached_state = self.node.z_state
-                    self.node.get_logger().debug(f"Position reached for state: {self.node.z_state}")
+                self.node.get_logger().debug(f"Position reached: error={position_error*1000:.2f}mm")
             
             # Velocity Goal (P-Controller for position)
             v_x = self.Kp * error_x

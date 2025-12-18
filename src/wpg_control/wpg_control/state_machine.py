@@ -2,6 +2,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
 from std_msgs.msg import String
+from geometry_msgs.msg import Pose
 from wpg_msgs.action import Grip, Release
 from wpg_msgs.srv import GetStatus
 
@@ -12,18 +13,25 @@ class StateMachine(Node):
         self.current_state = "RELEASED"
         
         self.state_pub = self.create_publisher(String, '/wpg/state', 10)
-        self.z_state_pub = self.create_publisher(String, '/wpg/z_state', 10)
+        self.target_pos_pub = self.create_publisher(Pose, '/target_pos', 10)
+        
+        # Define pose targets for each z_pos state
+        # Copied from original fri_node.py
+        self.pose_targets = {
+            "p1-DOWN": {"x": -0.300, "y": 0.0, "z": 0.250},
+            "p1-NEUTRAL": {"x": -0.300, "y": 0.0, "z": 0.350},
+            "p1-UP": {"x": -0.300, "y": 0.0, "z": 0.450},
+            "p2-DOWN": {"x": -0.050, "y": 0.0, "z": 0.250},
+            "p2-NEUTRAL": {"x": -0.050, "y": 0.0, "z": 0.350},
+            "p2-UP": {"x": -0.050, "y": 0.0, "z": 0.450}
+        }
         
         self._action_grip = ActionClient(self, Grip, 'wpg/grip')
         self._action_release = ActionClient(self, Release, 'wpg/release')
         self.status_client = self.create_client(GetStatus, 'wpg/get_status')
         
-        # Subscriber for position reached feedback
-        self.position_reached_sub = self.create_subscription(
-            String,
-            '/wpg/position_reached',
-            self.position_reached_callback,
-            10)
+        # Position reached tracking (using timer-based approach since fri_node no longer publishes position_reached)
+        self.position_check_timer = None
         
         # Initialize new state variables for the combined state machine
         self.z_pos = "p1-UP" # Start with UP
@@ -51,18 +59,14 @@ class StateMachine(Node):
             # Small delay before next state
             self.delay_timer = self.create_timer(1.0, self._advance_after_delay)
 
-    def position_reached_callback(self, msg):
-        """Called when FRI node reports position reached"""
-        reached_state = msg.data
-        self.get_logger().debug(f'Position reached callback: {reached_state}')
-        
-        if self.waiting_for_position and reached_state == self.z_pos:
+    def position_reached_callback(self):
+        """Timer-based position reached check (since fri_node no longer publishes position_reached)"""
+        # Assume position is reached after timeout
+        if self.waiting_for_position:
             self.waiting_for_position = False
-            self.get_logger().info('Position reached!')
-            # Reset timeout timer
-            if hasattr(self, 'position_timeout_timer'):
-                self.position_timeout_timer.cancel()
-            
+            self.get_logger().info('Position movement time elapsed')
+            if self.position_check_timer:
+                self.position_check_timer.cancel()
             self._check_and_advance()
 
     def _advance_after_delay(self):
@@ -76,14 +80,24 @@ class StateMachine(Node):
         # Could optionally retry or abort here.
 
     def publish_state_callback(self):
-        # Publish current states
+        # Publish current gripper state
         msg = String()
         msg.data = self.current_state
         self.state_pub.publish(msg)
 
-        z_msg = String()
-        z_msg.data = self.z_pos 
-        self.z_state_pub.publish(z_msg)
+        # Publish target pose based on current z_pos
+        if self.z_pos in self.pose_targets:
+            pose_msg = Pose()
+            target = self.pose_targets[self.z_pos]
+            pose_msg.position.x = target["x"]
+            pose_msg.position.y = target["y"]
+            pose_msg.position.z = target["z"]
+            # Identity quaternion (no rotation)
+            pose_msg.orientation.w = 1.0
+            pose_msg.orientation.x = 0.0
+            pose_msg.orientation.y = 0.0
+            pose_msg.orientation.z = 0.0
+            self.target_pos_pub.publish(pose_msg)
 
     def advance_to_next_state(self):
         """Advance to next state in sequence"""
@@ -146,18 +160,26 @@ class StateMachine(Node):
             self.z_pos = next_z
             self.get_logger().info(f'Moving to Z position: {self.z_pos}')
             
-            # Publish Z state
-            z_msg = String()
-            z_msg.data = self.z_pos
-            self.z_state_pub.publish(z_msg)
+            # Publish target pose
+            if self.z_pos in self.pose_targets:
+                pose_msg = Pose()
+                target = self.pose_targets[self.z_pos]
+                pose_msg.position.x = target["x"]
+                pose_msg.position.y = target["y"]
+                pose_msg.position.z = target["z"]
+                pose_msg.orientation.w = 1.0
+                pose_msg.orientation.x = 0.0
+                pose_msg.orientation.y = 0.0
+                pose_msg.orientation.z = 0.0
+                self.target_pos_pub.publish(pose_msg)
             
-            # Wait for position to be reached
+            # Wait for position to be reached (using timer)
             self.waiting_for_position = True
             
-            # Start timeout timer (10 seconds)
-            if hasattr(self, 'position_timeout_timer'):
-                self.position_timeout_timer.cancel()
-            self.position_timeout_timer = self.create_timer(10.0, self._position_timeout_callback)
+            # Start position check timer (3 seconds to reach position)
+            if self.position_check_timer:
+                self.position_check_timer.cancel()
+            self.position_check_timer = self.create_timer(3.0, self.position_reached_callback)
         
         # Check if grip state needs to change
         if next_grip != self.grip_state:

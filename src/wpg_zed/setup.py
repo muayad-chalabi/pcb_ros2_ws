@@ -20,7 +20,7 @@ setup(
     install_requires=[
         'setuptools',
         'opencv-python>=4.8.0',
-        'numpy>=1.24.0,<2.0',  # ROS2 Humble cv_bridge requires numpy <2.0
+        'numpy>=1.24.0',  # Allow NumPy 2.x for pyzed compatibility
         'ultralytics>=8.0.0',
         # Note: pyzed requires ZED SDK to be installed first
         # Install from: https://www.stereolabs.com/developers/release/

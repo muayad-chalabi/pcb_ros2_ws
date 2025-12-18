@@ -1,6 +1,9 @@
 build/
 install/
 log/
+my_bag/
+yolo/
+SVO/
 __pycache__/
 *.pyc
 .vscode/
