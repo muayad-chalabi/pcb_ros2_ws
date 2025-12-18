@@ -5,6 +5,8 @@ my_bag/
 yolo/
 SVO/
 zed_snapshots/
+zed-ros2-examples/
+zed-ros2-wrapper/
 __pycache__/
 *.pyc
 .vscode/
