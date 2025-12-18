@@ -4,6 +4,7 @@ log/
 my_bag/
 yolo/
 SVO/
+zed_snapshots/
 __pycache__/
 *.pyc
 .vscode/
