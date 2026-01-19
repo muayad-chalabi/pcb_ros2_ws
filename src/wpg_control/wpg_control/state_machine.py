@@ -18,12 +18,24 @@ class StateMachine(Node):
         # Define pose targets for each z_pos state
         # Copied from original fri_node.py
         self.pose_targets = {
-            "p1-DOWN": {"x": -0.300, "y": 0.0, "z": 0.250},
-            "p1-NEUTRAL": {"x": -0.300, "y": 0.0, "z": 0.350},
-            "p1-UP": {"x": -0.300, "y": 0.0, "z": 0.450},
-            "p2-DOWN": {"x": -0.050, "y": 0.0, "z": 0.250},
-            "p2-NEUTRAL": {"x": -0.050, "y": 0.0, "z": 0.350},
-            "p2-UP": {"x": -0.050, "y": 0.0, "z": 0.450}
+            "p1-DOWN":      {"x": -0.265, "y": -0.364, "z": 0.250},
+            "p1-NEUTRAL":   {"x": -0.265, "y": -0.364, "z": 0.350},
+            "p1-UP":        {"x": -0.265, "y": -0.364, "z": 0.450},
+            "p2-DOWN":      {"x": -0.105, "y": -0.364, "z": 0.250},
+            "p2-NEUTRAL":   {"x": -0.105, "y": -0.364, "z": 0.350},
+            "p2-UP":        {"x": -0.105, "y": -0.364, "z": 0.450},
+            "p3-DOWN":      {"x": -0.265, "y": -0.524, "z": 0.250},
+            "p3-NEUTRAL":   {"x": -0.265, "y": -0.524, "z": 0.350},
+            "p3-UP":        {"x": -0.265, "y": -0.524, "z": 0.450},
+            "p4-DOWN":      {"x": -0.105, "y": -0.524, "z": 0.250},
+            "p4-NEUTRAL":   {"x": -0.105, "y": -0.524, "z": 0.350},
+            "p4-UP":        {"x": -0.105, "y": -0.524, "z": 0.450},
+            "p5-DOWN":      {"x": -0.265, "y": -0.684, "z": 0.250},
+            "p5-NEUTRAL":   {"x": -0.265, "y": -0.684, "z": 0.350},
+            "p5-UP":        {"x": -0.247, "y": -0.336, "z": 0.760},
+            "p6-DOWN":      {"x": -0.265, "y": -0.684, "z": 0.250},
+            "p6-NEUTRAL":   {"x": -0.265, "y": -0.684, "z": 0.350},
+            "p6-UP":        {"x": -0.247, "y": -0.450, "z": 0.760}
         }
         
         self._action_grip = ActionClient(self, Grip, 'wpg/grip')
@@ -85,38 +97,30 @@ class StateMachine(Node):
         msg.data = self.current_state
         self.state_pub.publish(msg)
 
-        # Publish target pose based on current z_pos
-        if self.z_pos in self.pose_targets:
-            pose_msg = Pose()
-            target = self.pose_targets[self.z_pos]
-            pose_msg.position.x = target["x"]
-            pose_msg.position.y = target["y"]
-            pose_msg.position.z = target["z"]
-            # Identity quaternion (no rotation)
-            pose_msg.orientation.w = 1.0
-            pose_msg.orientation.x = 0.0
-            pose_msg.orientation.y = 0.0
-            pose_msg.orientation.z = 0.0
-            self.target_pos_pub.publish(pose_msg)
+
 
     def advance_to_next_state(self):
         """Advance to next state in sequence"""
         # Define the sequence as (z_state, grip_state) tuples
+        # sequence = [
+        #     ("p3-UP", "RELEASED"),
+        #     ("p3-DOWN", "RELEASED"),
+        #     ("p3-DOWN", "GRIPPED"),
+        #     ("p3-UP", "GRIPPED"),
+        #     ("p4-UP", "GRIPPED"),
+        #     ("p4-DOWN", "GRIPPED"),
+        #     ("p4-DOWN", "RELEASED"),
+        #     ("p4-DOWN", "GRIPPED"),
+        #     ("p4-UP", "GRIPPED"),
+        #     ("p3-UP", "GRIPPED"),
+        #     ("p3-DOWN", "GRIPPED"),
+        #     ("p3-DOWN", "RELEASED")
+        # ]
+
         sequence = [
-            ("p1-UP", "RELEASED"),
-            ("p1-DOWN", "RELEASED"),
-            ("p1-DOWN", "GRIPPED"),
-            ("p1-UP", "GRIPPED"),
-            ("p2-UP", "GRIPPED"),
-            ("p2-DOWN", "GRIPPED"),
-            ("p2-DOWN", "RELEASED"),
-            ("p2-UP", "RELEASED"),
-            ("p2-DOWN", "RELEASED"),
-            ("p2-DOWN", "GRIPPED"),
-            ("p2-UP", "GRIPPED"),
-            ("p1-UP", "GRIPPED"),
-            ("p1-DOWN", "GRIPPED"),
-            ("p1-DOWN", "RELEASED"),
+            ("p5-UP", "GRIPPED"),
+            ("p6-UP", "GRIPPED")
+
         ]
         
         # Find current position in sequence

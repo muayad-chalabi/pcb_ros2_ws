@@ -32,11 +32,23 @@ def generate_launch_description():
         }.items()
     )
 
+    # Argument to enable/disable State Machine
+    enable_sm_arg = DeclareLaunchArgument(
+        'enable_sm',
+        default_value='true',
+        description='Enable State Machine (disables manual click-to-move)'
+    )
+
+    from launch.conditions import IfCondition
+    from launch.substitutions import PythonExpression
+
+    # Conditional launch of State Machine
     state_machine_node = Node(
         package='wpg_control',
         executable='state_machine',
         name='state_machine',
-        output='screen'
+        output='screen',
+        condition=IfCondition(LaunchConfiguration('enable_sm'))
     )
     
     fri_node = Node(
@@ -46,14 +58,32 @@ def generate_launch_description():
         output='screen',
         parameters=[
             {'lbr_ver': 'iiwa14'},
-            {'port': 30200}
+            {'port': 30200},
+            # Always block manual control in FRI node because:
+            # - In Auto mode, wpg_control State Machine controls it.
+            # - In Manual mode, the new Manual State Machine controls it.
+            {'block_manual_control': True}
         ]
+    )
+
+    from launch.conditions import UnlessCondition
+    
+    # Conditional launch of Manual State Machine (when enable_sm is FALSE)
+    manual_sm_node = Node(
+        package='wpg_fri',
+        executable='manual_sm_node',
+        name='manual_sm_node',
+        output='screen',
+        condition=UnlessCondition(LaunchConfiguration('enable_sm'))
     )
 
     return LaunchDescription([
         ip_arg,
         port_arg,
+        enable_sm_arg,
         driver_launch,
         state_machine_node,
+        manual_sm_node,
         fri_node
     ])
+
