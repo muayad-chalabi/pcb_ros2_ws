@@ -27,6 +27,7 @@ setup(
             'fri_standalone = wpg_fri.fri_standalone:main',
             'task_teleop = wpg_fri.task_teleop:main',
             'manual_sm_node = wpg_fri.manual_sm_node:main',
+            'point_cloud_freezer = wpg_fri.point_cloud_freezer:main',
         ],
     },
 )

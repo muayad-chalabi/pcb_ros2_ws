@@ -1,10 +1,14 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
-from std_msgs.msg import String
+from std_msgs.msg import String, Int8
 from geometry_msgs.msg import Pose
 from wpg_msgs.action import Grip, Release
 from wpg_msgs.srv import GetStatus
+from scipy.spatial.transform import Rotation as R
+import numpy as np
+import time
+import math
 
 class StateMachine(Node):
     def __init__(self):
@@ -14,6 +18,7 @@ class StateMachine(Node):
         
         self.state_pub = self.create_publisher(String, '/wpg/state', 10)
         self.target_pos_pub = self.create_publisher(Pose, '/target_pos', 10)
+        self.path_mode_pub = self.create_publisher(Int8, '/wpg/path_mode', 10)
         
         # Define pose targets for each z_pos state
         # Copied from original fri_node.py
@@ -42,24 +47,24 @@ class StateMachine(Node):
         self._action_release = ActionClient(self, Release, 'wpg/release')
         self.status_client = self.create_client(GetStatus, 'wpg/get_status')
         
-        # Position reached tracking (using timer-based approach since fri_node no longer publishes position_reached)
-        self.position_check_timer = None
+        # Position reached tracking
+        self.current_ee_pose = None
+        self.current_target_feedback = None
         
+        # Feedback Subscribers
+        self.ee_pose_sub = self.create_subscription(Pose, '/wpg/ee_pose', self.ee_pose_callback, 10)
+        self.target_feedback_sub = self.create_subscription(Pose, '/wpg/target_feedback', self.target_feedback_callback, 10)
+        
+        self.arrival_time = None
+        self.waiting_for_position = False
+        self.waiting_for_grip = False
+       
         # Initialize new state variables for the combined state machine
         self.z_pos = "p1-UP" # Start with UP
         self.grip_state = "RELEASED" # Initial grip state
         
-        # Timer for publishing state (10Hz)
-        self.publish_timer = self.create_timer(0.1, self.publish_state_callback)
-        
-        # Don't use timer - advance on position reached instead
-        # self.cycle_timer = self.create_timer(5.0, self.cycle_z_grip_state) # Renamed to reflect new logic
-        
-        # Track if we're waiting for position
-        self.waiting_for_position = False
-        self.waiting_for_grip = False
-        
-        self.get_logger().info(f'State Machine started. Initial state: Z={self.z_pos}, Grip={self.grip_state}')
+        # Timer for state machine updates (10Hz)
+        self.create_timer(0.1, self.loop)
         
         # Start first movement
         self.advance_to_next_state()
@@ -71,15 +76,54 @@ class StateMachine(Node):
             # Small delay before next state
             self.delay_timer = self.create_timer(1.0, self._advance_after_delay)
 
-    def position_reached_callback(self):
-        """Timer-based position reached check (since fri_node no longer publishes position_reached)"""
-        # Assume position is reached after timeout
-        if self.waiting_for_position:
-            self.waiting_for_position = False
-            self.get_logger().info('Position movement time elapsed')
-            if self.position_check_timer:
-                self.position_check_timer.cancel()
-            self._check_and_advance()
+    def ee_pose_callback(self, msg):
+        self.current_ee_pose = msg
+
+    def target_feedback_callback(self, msg):
+        self.current_target_feedback = msg
+
+    def loop(self):
+        # 1. Publish state
+        self.publish_state_callback()
+        
+        # 2. Check arrival
+        if not self.waiting_for_position:
+            return
+            
+        if self.current_ee_pose is None or self.current_target_feedback is None:
+            return
+
+        # Position Error
+        p_target = np.array([self.current_target_feedback.position.x, 
+                             self.current_target_feedback.position.y, 
+                             self.current_target_feedback.position.z])
+        p_curr = np.array([self.current_ee_pose.position.x, 
+                           self.current_ee_pose.position.y, 
+                           self.current_ee_pose.position.z])
+        pos_error = np.linalg.norm(p_target - p_curr)
+        
+        # Orientation Error
+        q_target = self.current_target_feedback.orientation
+        q_curr = self.current_ee_pose.orientation
+        r_target = R.from_quat([q_target.x, q_target.y, q_target.z, q_target.w])
+        r_curr = R.from_quat([q_curr.x, q_curr.y, q_curr.z, q_curr.w])
+        rot_error = np.linalg.norm((r_target.inv() * r_curr).as_rotvec())
+        
+        POS_TOLERANCE = 0.007 # 7mm
+        ROT_TOLERANCE = 0.052 # ~3 degrees
+        
+        if pos_error < POS_TOLERANCE and rot_error < ROT_TOLERANCE:
+            if self.arrival_time is None:
+                self.arrival_time = time.time()
+                self.get_logger().info(f"Target reached (pos_err={pos_error*1000:.2f}mm, rot_err={math.degrees(rot_error):.2f}deg). Waiting 1s...")
+            
+            if time.time() - self.arrival_time > 1.0:
+                self.get_logger().info("Wait complete. Transitioning.")
+                self.waiting_for_position = False
+                self.arrival_time = None
+                self._check_and_advance()
+        else:
+            self.arrival_time = None
 
     def _advance_after_delay(self):
         self.delay_timer.cancel()
@@ -98,6 +142,11 @@ class StateMachine(Node):
         self.state_pub.publish(msg)
 
 
+
+    def publish_path_mode(self, mode):
+        msg = Int8()
+        msg.data = int(mode)
+        self.path_mode_pub.publish(msg)
 
     def advance_to_next_state(self):
         """Advance to next state in sequence"""
@@ -128,38 +177,26 @@ class StateMachine(Node):
         # This avoids issues if the physical state doesn't perfectly match a sequence step,
         # or if a state appears multiple times in the sequence.
         
-        # Initialize self.sequence_idx in __init__ to 0 if not already done.
-        # e.g., self.sequence_idx = 0 
-        
         # If this is the first call, or if we need to reset, ensure index is valid.
         if not hasattr(self, 'sequence_idx'):
             self.sequence_idx = 0
         
-        # Always advance to the next step in the sequence
-        next_index = (self.sequence_idx + 1) % len(sequence)
-        
-        # Update the sequence index for the next iteration
-        self.sequence_idx = next_index
+        # Get the current target state from the sequence
+        current_target_z, current_target_grip = sequence[self.sequence_idx]
 
-
-        # try:
-        #     current_index = sequence.index(current_combined_state)
-        #     next_index = (current_index + 1) % len(sequence)
-        # except ValueError:
-        #     self.get_logger().warn(f'Current combined state {current_combined_state} not found in sequence. Starting from beginning.')
-        #     next_index = 0
-        
-        # Get next state
-        next_z, next_grip = sequence[next_index]
-        
-        self.get_logger().info(f'Advancing to ({next_z}, {next_grip})')
-        
-        z_changed = False
-        grip_changed = False
+        # Update the sequence index ONLY if we are already at the target state
+        if current_target_z == self.z_pos and current_target_grip == self.grip_state:
+            next_index = (self.sequence_idx + 1) % len(sequence)
+            self.sequence_idx = next_index
+            next_z, next_grip = sequence[self.sequence_idx]
+            self.get_logger().info(f'Advancing to next sequence step: ({next_z}, {next_grip})')
+        else:
+            # If we are not yet at the target state, we should continue trying to reach it.
+            next_z, next_grip = current_target_z, current_target_grip
+            self.get_logger().info(f'Still working on current sequence step: ({next_z}, {next_grip})')
         
         # Check if Z position needs to change
         if next_z != self.z_pos:
-            z_changed = True
             # Update Z state
             self.z_pos = next_z
             self.get_logger().info(f'Moving to Z position: {self.z_pos}')
@@ -176,18 +213,22 @@ class StateMachine(Node):
                 pose_msg.orientation.y = 0.0
                 pose_msg.orientation.z = 0.0
                 self.target_pos_pub.publish(pose_msg)
+                
+                # Determine Manhattan path mode based on target Z
+                if "DOWN" in self.z_pos:
+                    self.publish_path_mode(1) # Approach
+                elif "UP" in self.z_pos:
+                    self.publish_path_mode(2) # Depart
+                else:
+                    self.publish_path_mode(0)
             
-            # Wait for position to be reached (using timer)
+            # Wait for position to be reached
             self.waiting_for_position = True
-            
-            # Start position check timer (3 seconds to reach position)
-            if self.position_check_timer:
-                self.position_check_timer.cancel()
-            self.position_check_timer = self.create_timer(3.0, self.position_reached_callback)
+            self.arrival_time = None
+            return # IMPORTANT: Wait for arrival before checking grip
         
-        # Check if grip state needs to change
+        # Check if grip state needs to change (only if position is already correct)
         if next_grip != self.grip_state:
-            grip_changed = True
             self.get_logger().info(f'Changing grip state to {next_grip}...')
             
             # Set waiting flag BEFORE sending goal

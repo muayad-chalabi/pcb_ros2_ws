@@ -1,6 +1,8 @@
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String, Int8
+from rclpy.duration import Duration
+from std_msgs.msg import String, Int8, Float32, Bool
+from sensor_msgs.msg import PointCloud2, JointState
 from geometry_msgs.msg import Pose
 import pyfri as fri
 import numpy as np
@@ -41,6 +43,10 @@ class FRINode(Node):
         self.declare_parameter('block_manual_control', False)
         self.block_manual_control = self.get_parameter('block_manual_control').get_parameter_value().bool_value
         
+        self.declare_parameter('manhattan', True)
+        self.manhattan_enabled = self.get_parameter('manhattan').get_parameter_value().bool_value
+        self.get_logger().info(f"Manhattan path enabled: {self.manhattan_enabled}")
+        
         # Target pose subscription
         self.target_pose = None
         self.subscription = self.create_subscription(
@@ -59,12 +65,36 @@ class FRINode(Node):
         # Publisher for position reached status
         self.position_reached_pub = self.create_publisher(String, '/wpg/position_reached', 10)
         
+        # Gripper width subscription
+        self.gripper_width = 118.0
+        self.width_sub = self.create_subscription(
+            Float32,
+            '/wpg/width',
+            self.width_callback,
+            10)
+        
         # Publisher for FRI State
         self.fri_state_pub = self.create_publisher(Int8, '/wpg/fri_state', 10)
+
+        # Manhattan path mode subscriber
+        self.path_mode = 0 # 0=Default, 1=Pick (XY->Rot->Z), 2=Drop (Z->Rot->XY)
+        self.path_mode_sub = self.create_subscription(
+            Int8,
+            '/wpg/path_mode',
+            self.path_mode_callback,
+            10)
 
         # Publishers for feedback control:
         self.ee_pose_pub = self.create_publisher(Pose, '/wpg/ee_pose', 10)
         self.target_feedback_pub = self.create_publisher(Pose, '/wpg/target_feedback', 10)
+
+        # Gripped state subscription
+        self.is_gripped = False
+        self.gripped_sub = self.create_subscription(
+            Bool,
+            '/wpg/is_gripped',
+            self.gripped_callback,
+            10)
 
         # Track last FRI update time for conditional TF publishing
         self.last_fri_update_time = None
@@ -96,10 +126,15 @@ class FRINode(Node):
         
         self.current_vis_position = [0.0, 0.0, 0.0]
         self.current_vis_rpy = [0.0, 0.0, 0.0]
+        self.current_vis_q = [0.0] * 7
+        
+        # Joint State Publisher
+        self.joint_state_pub = self.create_publisher(JointState, '/joint_states', 10)
         
         # Timer for visualization (20 Hz)
         self.vis_timer = self.create_timer(0.05, self._visualization_timer_callback)
         
+        # Publish static transform for camera (relative to EE)
         # Publish static transform for camera (relative to EE)
         # Assuming a known constant TF from EE to Camera
         # Example: Camera is mounted 5cm above the flange (z) and 3cm forward (x)
@@ -107,41 +142,50 @@ class FRINode(Node):
         t_cam.header.stamp = self.get_clock().now().to_msg()
         t_cam.header.frame_id = 'zed_left_camera_frame_optical' 
         t_cam.child_frame_id = 'lbr_link_ee'
-        t_cam.transform.translation.x = 0.070
-        t_cam.transform.translation.y = -0.050
-        t_cam.transform.translation.z = -0.100
+        t_cam.transform.translation.x = 0.060301
+        t_cam.transform.translation.y = -0.06
+        t_cam.transform.translation.z = -0.107
         t_cam.transform.rotation.w = 1.0 # Identity rotation relative to EE
 
-        # Publish static transform for map -> lbr_link_0 (World Anchor)
+        # Publish static transform for lbr_link_0 -> map_alt (Stationary World)
         t_world = TransformStamped()
         t_world.header.stamp = self.get_clock().now().to_msg()
-        t_world.header.frame_id = 'map_alt'
-        t_world.child_frame_id = 'lbr_link_0' # Anchor robot base to map
+        t_world.header.frame_id = 'lbr_link_0'
+        t_world.child_frame_id = 'map_alt' 
         t_world.transform.translation.x = 0.0
         t_world.transform.translation.y = 0.0
         t_world.transform.translation.z = 0.0
         t_world.transform.rotation.w = 1.0
+
+        # Publish static transform for lbr_link_0 -> viz_link_0 (Visual Sync)
+        t_viz = TransformStamped()
+        t_viz.header.stamp = self.get_clock().now().to_msg()
+        t_viz.header.frame_id = 'lbr_link_0'
+        t_viz.child_frame_id = 'viz_link_0'
+        t_viz.transform.rotation.w = 1.0
         
         self.pose_file_path = os.path.expanduser('~/.ros/wpg_last_pose.json')
         self.load_last_pose()
         
-        # Publish static transform for camera (relative to EE)
-        # Using the loaded values or defaults if loading failed
-        # Static TF publisher is already set up in timer, but we need to ensure values are there.
-        # ... (rest of init) ...
-        
-        self.static_broadcaster.sendTransform([t_cam, t_world])
+        self.static_broadcaster.sendTransform([t_cam, t_world, t_viz])
+
+    def path_mode_callback(self, msg):
+        self.path_mode = msg.data
+
+    def width_callback(self, msg):
+        self.gripper_width = msg.data
 
     def save_last_pose(self):
         """Save the last known visualization pose to a file."""
         try:
             data = {
-                'position': self.current_vis_position,
-                'rpy': self.current_vis_rpy
+                'position': [float(x) for x in self.current_vis_position],
+                'rpy': [float(x) for x in self.current_vis_rpy],
+                'q': [float(x) for x in self.current_vis_q]
             }
             with open(self.pose_file_path, 'w') as f:
                 json.dump(data, f)
-            self.get_logger().info(f"Saved last pose to {self.pose_file_path}: Pos={data['position']}")
+            self.get_logger().info(f"Saved last pose to {self.pose_file_path}. Pos={data['position']}, Q={data['q']}")
         except Exception as e:
             self.get_logger().warn(f"Failed to save last pose: {e}")
 
@@ -153,7 +197,8 @@ class FRINode(Node):
                     data = json.load(f)
                 self.current_vis_position = data.get('position', [0.0, 0.0, 0.0])
                 self.current_vis_rpy = data.get('rpy', [0.0, 0.0, 0.0])
-                self.get_logger().info(f"Loaded last pose from {self.pose_file_path}: Pos={self.current_vis_position}")
+                self.current_vis_q = data.get('q', [0.0] * 7)
+                self.get_logger().info(f"Loaded last pose from {self.pose_file_path}. Pos={self.current_vis_position}, Q={self.current_vis_q}")
             else:
                 self.get_logger().info("No last pose file found. Using defaults.")
                 self.current_vis_position = [0.0, 0.0, 0.0]
@@ -163,60 +208,89 @@ class FRINode(Node):
             self.current_vis_position = [0.0, 0.0, 0.0]
             self.current_vis_rpy = [0.0, 0.0, 0.0]
 
-    def update_visualization_state(self, position, rpy):
+    def gripped_callback(self, msg):
+        self.is_gripped = msg.data
+
+    def update_visualization_state(self, position, rpy, q=None):
         # This method is called from the FRI command loop (different thread)
         # For simple float assignments, Python's GIL often makes it "safe enough" for visualization.
         self.current_vis_position = position
         self.current_vis_rpy = rpy
+        if q is not None:
+            self.current_vis_q = list(q)
         self.last_fri_update_time = self.get_clock().now()
 
     def _visualization_timer_callback(self):
-        # Check if we have fresh data from FRI
-        if self.last_fri_update_time is None:
-            return
+        # We always publish the last known state to keep the TF tree alive in RViz
+        # even if FRI updates are temporarily paused or the robot is stationary.
             
-        # Check time difference
-        time_diff = (self.get_clock().now() - self.last_fri_update_time).nanoseconds / 1e9
-        if time_diff > 0.2: # 200ms timeout
-            return
+        now = self.get_clock().now()
+        stamp = now.to_msg()
 
-        # Publish end-effector TF
-        t = TransformStamped()
-        t.header.stamp = self.get_clock().now().to_msg()
-        t.header.frame_id = 'lbr_link_ee' # Robot base frame
-        t.child_frame_id = 'lbr_link_0' # EE frame
+        # Gather all transforms for atomic update
+        transforms = []
+
+        # 1. End-effector TF (Inverted to fix orientation as per prior work)
+        t_ee = TransformStamped()
+        t_ee.header.stamp = stamp
+        t_ee.header.frame_id = 'lbr_link_ee' 
+        t_ee.child_frame_id = 'lbr_link_0' 
         
-        # Current FK (Base -> EE)
-        # T_0_ee = [R, p; 0, 1]
         r_curr = R.from_euler('xyz', self.current_vis_rpy)
         p_curr = np.array(self.current_vis_position)
-        
-        # Inverted TF (EE -> Base)
-        # T_ee_0 = [R^T, -R^T * p; 0, 1]
         r_inv = r_curr.inv()
         p_inv = -r_inv.apply(p_curr)
         quat_inv = r_inv.as_quat()
         
-        t.transform.translation.x = p_inv[0]
-        t.transform.translation.y = p_inv[1]
-        t.transform.translation.z = p_inv[2]
+        t_ee.transform.translation.x = p_inv[0]
+        t_ee.transform.translation.y = p_inv[1]
+        t_ee.transform.translation.z = p_inv[2]
+        t_ee.transform.rotation.x = quat_inv[0]
+        t_ee.transform.rotation.y = quat_inv[1]
+        t_ee.transform.rotation.z = quat_inv[2]
+        t_ee.transform.rotation.w = quat_inv[3]
+        transforms.append(t_ee)
         
-        t.transform.rotation.x = quat_inv[0]
-        t.transform.rotation.y = quat_inv[1]
-        t.transform.rotation.z = quat_inv[2]
-        t.transform.rotation.w = quat_inv[3]
-        
-        self.tf_broadcaster.sendTransform(t)
+        # 2. Clamp TFs
+        for side in ['l', 'r']:
+            t_clamp = TransformStamped()
+            t_clamp.header.stamp = stamp
+            t_clamp.header.frame_id = 'lbr_link_ee'
+            t_clamp.child_frame_id = f'clamp_{side}'
+            
+            # X-axis is the gripping axis as per user correction
+            offset_x = (self.gripper_width / 2.0) / 1000.0
+            if side == 'l':
+                offset_x = -offset_x
+            
+            t_clamp.transform.translation.x = offset_x
+            t_clamp.transform.translation.y = 0.0
+            t_clamp.transform.translation.z = 0.150
+            t_clamp.transform.rotation.w = 1.0
+            transforms.append(t_clamp)
+
+        # Atomic TF Update
+        self.tf_broadcaster.sendTransform(transforms)
+
+        # 3. Joint States for RobotModel
+        js = JointState()
+        js.header.stamp = stamp
+        js.name = [f'viz_joint_a{i+1}' for i in range(7)]
+        js.position = [float(x) for x in self.current_vis_q]
+        self.joint_state_pub.publish(js)
+
         
         # Publish EE Pose for feedback
+        # This must be EE in Base frame for state machine to compare with target
         ee_pose = Pose()
-        ee_pose.position.x = p_inv[0]
-        ee_pose.position.y = p_inv[1]
-        ee_pose.position.z = p_inv[2]
-        ee_pose.orientation.x = quat_inv[0]
-        ee_pose.orientation.y = quat_inv[1]
-        ee_pose.orientation.z = quat_inv[2]
-        ee_pose.orientation.w = quat_inv[3]
+        ee_pose.position.x = p_curr[0]
+        ee_pose.position.y = p_curr[1]
+        ee_pose.position.z = p_curr[2]
+        quat_curr = r_curr.as_quat()
+        ee_pose.orientation.x = quat_curr[0]
+        ee_pose.orientation.y = quat_curr[1]
+        ee_pose.orientation.z = quat_curr[2]
+        ee_pose.orientation.w = quat_curr[3]
         self.ee_pose_pub.publish(ee_pose)
         
         # Publish Target Feedback if available
@@ -225,11 +299,11 @@ class FRINode(Node):
         
         # Publish markers
         marker_array = MarkerArray()
+        lifetime = Duration(seconds=0.5).to_msg()
 
-        
         # 1. Ball for End Effector
         marker_ee = Marker()
-        marker_ee.header.stamp = self.get_clock().now().to_msg()
+        marker_ee.header.stamp = stamp
         marker_ee.header.frame_id = 'lbr_link_ee'
         marker_ee.ns = "end_effector"
         marker_ee.id = 0
@@ -243,11 +317,13 @@ class FRINode(Node):
         marker_ee.color.r = 1.0 # Red
         marker_ee.color.g = 0.0
         marker_ee.color.b = 0.0
+        marker_ee.lifetime = lifetime
+        marker_ee.frame_locked = True
         marker_array.markers.append(marker_ee)
         
         # 2. Box for Camera
         marker_cam = Marker()
-        marker_cam.header.stamp = self.get_clock().now().to_msg()
+        marker_cam.header.stamp = stamp
         marker_cam.header.frame_id = 'zed_left_camera_frame_optical'
         marker_cam.ns = "camera_box"
         marker_cam.id = 1
@@ -261,7 +337,77 @@ class FRINode(Node):
         marker_cam.color.r = 0.0
         marker_cam.color.g = 1.0 # Green
         marker_cam.color.b = 0.0
+        marker_cam.lifetime = lifetime
+        marker_cam.frame_locked = True
         marker_array.markers.append(marker_cam)
+        
+        # 3. Clamp Markers
+        for i, side in enumerate(['l', 'r']):
+            marker_clamp = Marker()
+            marker_clamp.header.stamp = stamp
+            marker_clamp.header.frame_id = f'clamp_{side}'
+            marker_clamp.ns = "clamps"
+            marker_clamp.id = 10 + i
+            marker_clamp.type = Marker.CUBE
+            marker_clamp.action = Marker.ADD
+            marker_clamp.pose.orientation.w = 1.0
+            marker_clamp.scale.x = 0.025
+            marker_clamp.scale.y = 0.025
+            marker_clamp.scale.z = 0.085
+            marker_clamp.color.a = 0.8
+            marker_clamp.color.r = 0.75 # Silver/Grey
+            marker_clamp.color.g = 0.75
+            marker_clamp.color.b = 0.75
+            marker_clamp.lifetime = lifetime
+            marker_clamp.frame_locked = True
+            marker_array.markers.append(marker_clamp)
+        
+        # 4. Gripper Body
+        # Dimensions: 48, 120, 80 mm -> 0.048, 0.12, 0.08 m
+        # COM: (0, 0, -0.05) m from lbr_link_ee
+        marker_gripper = Marker()
+        marker_gripper.header.stamp = stamp
+        marker_gripper.header.frame_id = 'lbr_link_ee'
+        marker_gripper.ns = "gripper_body"
+        marker_gripper.id = 20
+        marker_gripper.type = Marker.CUBE
+        marker_gripper.action = Marker.ADD
+        marker_gripper.pose.position.z = 0.05
+        marker_gripper.pose.orientation.w = 1.0
+        marker_gripper.scale.x = 0.12
+        marker_gripper.scale.y = 0.048
+        marker_gripper.scale.z = 0.08
+        marker_gripper.color.a = 0.6
+        marker_gripper.color.r = 0.4
+        marker_gripper.color.g = 0.4
+        marker_gripper.color.b = 0.4
+        marker_gripper.lifetime = lifetime
+        marker_gripper.frame_locked = True
+        marker_array.markers.append(marker_gripper)
+
+        # 5. Gripped Object
+        # Dimensions: 10, 10, 10 mm -> 0.01 m cube
+        # COM: (0, 0, -0.20) m from lbr_link_ee
+        # Only visible if is_gripped is True
+        marker_object = Marker()
+        marker_object.header.stamp = stamp
+        marker_object.header.frame_id = 'lbr_link_ee'
+        marker_object.ns = "gripped_object"
+        marker_object.id = 30
+        marker_object.type = Marker.CUBE
+        marker_object.action = Marker.ADD if self.is_gripped else Marker.DELETE
+        marker_object.pose.position.z = 0.20
+        marker_object.pose.orientation.w = 1.0
+        marker_object.scale.x = 0.01
+        marker_object.scale.y = 0.01
+        marker_object.scale.z = 0.01
+        marker_object.color.a = 1.0
+        marker_object.color.r = 1.0 # Bright Red
+        marker_object.color.g = 1.0 # Yellow
+        marker_object.color.b = 0.0
+        marker_object.lifetime = lifetime
+        marker_object.frame_locked = True
+        marker_array.markers.append(marker_object)
         
         self.marker_publisher.publish(marker_array)
 
@@ -271,9 +417,9 @@ class FRINode(Node):
         
     def clicked_point_callback(self, msg):
         if self.block_manual_control:
-            self.get_logger().warn("Manual control blocked because State Machine is active.")
+            # Silence this warning to avoid user confusion. 
+            # Click handling is migrated to manual_sm_node or automated state_machine.
             return
-
         try:
             # Transform point to robot base frame (lbr_link_0)
             transform = self.tf_buffer.lookup_transform('lbr_link_0', msg.header.frame_id, rclpy.time.Time())
@@ -370,7 +516,8 @@ class FRIClient(fri.LBRClient):
             rpy_vis = self.fk_rpy_func(q_val)
             self.node.update_visualization_state(
                 [float(p_vis[0]), float(p_vis[1]), float(p_vis[2])],
-                [float(rpy_vis[0]), float(rpy_vis[1]), float(rpy_vis[2])]
+                [float(rpy_vis[0]), float(rpy_vis[1]), float(rpy_vis[2])],
+                q_val
             )
         except Exception as e:
             self.node.get_logger().error(f"Error updating visualization: {e}")
@@ -583,6 +730,37 @@ class FRIClient(fri.LBRClient):
             vg[3] = v_a  # A velocity
             vg[4] = v_b  # B velocity
             vg[5] = v_c  # C velocity
+
+            # Manhattan path sequencing
+            if self.node.manhattan_enabled and self.node.path_mode != 0:
+                xy_err = math.sqrt(error_x**2 + error_y**2)
+                rot_err = np.linalg.norm(rot_vec)
+                z_err = abs(error_z)
+                
+                # Tolerances for sequencing
+                XY_TOL = 0.005 # 5mm
+                ROT_TOL = 0.035 # ~2 degrees
+                Z_TOL = 0.005 # 5mm
+                
+                if self.node.path_mode == 1: # Pick/Approach Order: 1) XY, 2) Angles, 3) Z
+                    if xy_err > XY_TOL:
+                        vg[2] = 0.0 # Zero Z
+                        vg[3] = vg[4] = vg[5] = 0.0 # Zero Rot
+                    elif rot_err > ROT_TOL:
+                        vg[0] = vg[1] = vg[2] = 0.0 # Zero Translation
+                    else:
+                        vg[0] = vg[1] = 0.0 # Zero XY
+                        vg[3] = vg[4] = vg[5] = 0.0 # Zero Rot
+                
+                elif self.node.path_mode == 2: # Drop/Depart Order: 1) Z, 2) Angles, 3) XY
+                    if z_err > Z_TOL:
+                        vg[0] = vg[1] = 0.0 # Zero XY
+                        vg[3] = vg[4] = vg[5] = 0.0 # Zero Rot
+                    elif rot_err > ROT_TOL:
+                        vg[0] = vg[1] = vg[2] = 0.0 # Zero Translation
+                    else:
+                        vg[2] = 0.0 # Zero Z
+                        vg[3] = vg[4] = vg[5] = 0.0 # Zero Rot
             
             # Solve IK
             dt = self.robotState().getSampleTime()
@@ -623,12 +801,9 @@ def main(args=None):
         rclpy.spin(node)
     except KeyboardInterrupt:
         node.get_logger().info('Keyboard interrupt received')
+    finally:
         # Save pose on exit
         node.save_last_pose()
-    finally:
-        # Save pose on exit (redundant check but safe)
-        if rclpy.ok():
-             node.save_last_pose()
 
         # Signal FRI loop to stop
         node.fri_running = False

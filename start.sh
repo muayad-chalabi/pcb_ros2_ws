@@ -31,13 +31,38 @@ echo "Launching: Gripper Driver, State Machine, and FRI Node"
 
 # Check for "manual" argument
 ENABLE_SM="true"
-if [ "$1" == "manual" ]; then
-    echo "Starting in MANUAL mode (State Machine DISABLED, Click-to-Move ENABLED)"
-    ENABLE_SM="false"
+MANHATTAN="true"
+
+# Argument parsing
+for arg in "$@"; do
+    if [ "$arg" == "manual" ]; then
+        ENABLE_SM="false"
+    elif [ "$arg" == "no-manhattan" ]; then
+        MANHATTAN="false"
+    elif [ "$arg" == "help" ] || [ "$arg" == "-h" ]; then
+        echo "Usage: ./start.sh [manual] [no-manhattan]"
+        echo "  manual: Disable automated sequence, enable click-to-move State Machine"
+        echo "  no-manhattan: Disable one-axis-at-a-time movement"
+        exit 0
+    else
+        echo "Unknown argument: $arg"
+        echo "Valid arguments: manual, no-manhattan, help"
+        exit 1
+    fi
+done
+
+if [ "$ENABLE_SM" == "true" ]; then
+    echo "Starting in AUTOMATIC mode (State Machine ENABLED, Click-to-Move BLOCKED in fri_node)"
+    echo "Use './start.sh manual' to enable click-to-move state machine"
 else
-    echo "Starting in AUTOMATIC mode (State Machine ENABLED, Click-to-Move BLOCKED)"
-    echo "Use './start.sh manual' to enable click-to-move"
+    echo "Starting in MANUAL mode (Automated sequence DISABLED, Click-to-Move State Machine ENABLED)"
+fi
+
+if [ "$MANHATTAN" == "true" ]; then
+    echo "Manhattan path ENABLED"
+else
+    echo "Manhattan path DISABLED"
 fi
 
 # Launch the system
-ros2 launch wpg_control system.launch.py enable_sm:=$ENABLE_SM
+ros2 launch wpg_control system.launch.py enable_sm:=$ENABLE_SM manhattan:=$MANHATTAN

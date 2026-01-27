@@ -4,7 +4,10 @@ import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionServer
 from wpg_msgs.action import Grip, Release, Move
-from wpg_msgs.srv import Home, GetStatus
+from wpg_msgs.action import Home as HomeAction
+from wpg_msgs.srv import Home as HomeService
+from wpg_msgs.srv import GetStatus
+from std_msgs.msg import Float32
 
 class WPGDriver(Node):
     def __init__(self):
@@ -21,6 +24,9 @@ class WPGDriver(Node):
         
         self.connect()
         
+        # Publishers
+        self.width_pub = self.create_publisher(Float32, '/wpg/width', 10)
+        
         # Action Servers
         self._action_grip = ActionServer(
             self, Grip, 'wpg/grip', self.execute_grip_callback)
@@ -28,12 +34,32 @@ class WPGDriver(Node):
             self, Release, 'wpg/release', self.execute_release_callback)
         self._action_move = ActionServer(
             self, Move, 'wpg/move', self.execute_move_callback)
+        self._action_home = ActionServer(
+            self, HomeAction, 'wpg/home', self.execute_home_callback)
             
         # Service Servers
-        self.srv_home = self.create_service(Home, 'wpg/home', self.home_callback)
+        self.srv_home = self.create_service(HomeService, 'wpg/home', self.home_callback)
         self.srv_status = self.create_service(GetStatus, 'wpg/get_status', self.get_status_callback)
         
+        # Timer for status/position polling (10Hz)
+        self.poll_timer = self.create_timer(0.1, self.poll_status)
+        
         self.get_logger().info(f'WPG Driver started on {self.ip}:{self.port}')
+
+    def poll_status(self):
+        if not self.connected:
+            return
+            
+        try:
+            # Polling position
+            pos_resp = self.send_command("VALUE[0][0]?")
+            if "VALUE" in pos_resp:
+                width_mm = float(pos_resp.split('=')[1]) / 1000.0
+                msg = Float32()
+                msg.data = width_mm
+                self.width_pub.publish(msg)
+        except Exception as e:
+            self.get_logger().error(f"Error in poll_status: {e}")
 
     def connect(self):
         try:
@@ -171,6 +197,23 @@ class WPGDriver(Node):
         resp = self.send_command(f"SETVAL(0, 0, {val})")
         
         result = Move.Result()
+        if "ERR" in resp:
+            result.success = False
+            result.message = resp
+            goal_handle.abort()
+        else:
+            result.success = True
+            result.message = resp
+            goal_handle.succeed()
+        return result
+
+    def execute_home_callback(self, goal_handle):
+        self.get_logger().info('Executing Home Action...')
+        # goal = goal_handle.request # No args needed
+        
+        resp = self.send_command("HOME(0)")
+        
+        result = HomeAction.Result()
         if "ERR" in resp:
             result.success = False
             result.message = resp

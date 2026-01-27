@@ -3,8 +3,8 @@ import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
 from geometry_msgs.msg import PointStamped, Pose
-from std_msgs.msg import Int8
-from wpg_msgs.action import Grip, Release
+from std_msgs.msg import Int8, Bool
+from wpg_msgs.action import Grip, Release, Home
 from tf2_ros import Buffer, TransformListener
 import tf2_geometry_msgs
 from scipy.spatial.transform import Rotation as R
@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import math
+import numpy as np
 
 class ManualStateMachine(Node):
     def __init__(self):
@@ -19,6 +20,7 @@ class ManualStateMachine(Node):
         
         # State definitions
         self.STATE_INITIALIZING = "INITIALIZING"
+        self.STATE_HOMING = "HOMING"
         self.STATE_PICK_READY = "PICK_READY"
         self.STATE_MOVING_TO_PICK = "MOVING_TO_PICK"
         self.STATE_GRIPPING = "GRIPPING"
@@ -27,6 +29,7 @@ class ManualStateMachine(Node):
         self.STATE_MOVING_TO_DROP = "MOVING_TO_DROP"
         self.STATE_RELEASING = "RELEASING"
         self.STATE_RETRACTING_DROP = "RETRACTING_DROP"
+        self.STATE_PRE_HOME_RELEASE = "PRE_HOME_RELEASE"
         
         self.state = self.STATE_INITIALIZING
         self.get_logger().info(f"State Machine Initialized. Current State: {self.state}")
@@ -34,9 +37,13 @@ class ManualStateMachine(Node):
         # Action Clients
         self._action_client_grip = ActionClient(self, Grip, 'wpg/grip')
         self._action_client_release = ActionClient(self, Release, 'wpg/release')
+        self._action_client_home = ActionClient(self, Home, 'wpg/home')
         
         # Publishers
         self.target_pub = self.create_publisher(Pose, '/target_pos', 10)
+        self.freeze_pub = self.create_publisher(Bool, '/wpg/freeze_cloud', 10)
+        self.path_mode_pub = self.create_publisher(Int8, '/wpg/path_mode', 10)
+        self.gripped_pub = self.create_publisher(Bool, '/wpg/is_gripped', 10)
         
         # Subscribers
         self.clicked_point_sub = self.create_subscription(
@@ -54,6 +61,9 @@ class ManualStateMachine(Node):
         self.current_target_feedback = None
         self.fri_state = -1
         self.arrival_time = None
+        self.last_freeze_state = None
+        self.is_gripped = False
+        self.last_gripped_state = None
 
 
             
@@ -65,7 +75,7 @@ class ManualStateMachine(Node):
 
 
         self.gripper_height = 0.214 # Height above point to place EE (same as fri_node default)
-        self.contact_height = 0.045 # how low the gripper drips below the surface when gripping
+        self.contact_height = 0.030 # how low the gripper drips below the surface when gripping
         
         # Check for action servers
         self.get_logger().info("Waiting for gripper action servers...")
@@ -86,8 +96,27 @@ class ManualStateMachine(Node):
         self.current_target_feedback = msg
         self.last_target_feedback_time = time.time()
         
+    def publish_freeze(self, active):
+        if active != self.last_freeze_state:
+            self.last_freeze_state = active
+            msg = Bool()
+            msg.data = active
+            self.freeze_pub.publish(msg)
+        
     def fri_state_callback(self, msg):
         self.fri_state = msg.data
+
+    def publish_path_mode(self, mode):
+        msg = Int8()
+        msg.data = int(mode)
+        self.path_mode_pub.publish(msg)
+
+    def publish_gripped(self, gripped):
+        if gripped != self.last_gripped_state:
+            self.last_gripped_state = gripped
+            msg = Bool()
+            msg.data = gripped
+            self.gripped_pub.publish(msg)
 
 
 
@@ -152,6 +181,7 @@ class ManualStateMachine(Node):
             
             # Publish
             self.target_pub.publish(target_pose)
+            self.publish_path_mode(1) # Mode 1: Approach (XY -> Rot -> Z)
             self.current_target = target_pose
             self.arrival_time = None # Reset arrival timer
             
@@ -163,11 +193,12 @@ class ManualStateMachine(Node):
             self.get_logger().info(f"Moving to DROP at: {target_point.x:.3f}, {target_point.y:.3f}, {target_point.z:.3f}")
             
             # Create pose
-            target_point.z = max(target_point.z + self.gripper_height, self.gripper_height)
+            target_point.z = max(target_point.z + self.gripper_height - self.contact_height/2, self.gripper_height)
             target_pose = self.construct_pose(target_point.x, target_point.y, target_point.z)
             
             # Publish
             self.target_pub.publish(target_pose)
+            self.publish_path_mode(1) # Mode 1: Approach (XY -> Rot -> Z)
             self.current_target = target_pose
             self.arrival_time = None # Reset arrival timer
             
@@ -200,14 +231,15 @@ class ManualStateMachine(Node):
         result = future.result().result
         if result.success:
             self.get_logger().info(f"Grip Success: {result.message}")
+            self.is_gripped = True
             time.sleep(1.0) # Wait for grip to stabilize
             self.get_logger().info("Retracting UP 400mm...")
             
             # Retract logic
             if self.current_target:
-                new_target = self.current_target
-                new_target.position.z += 0.4 # +400mm
+                new_target = self.construct_pose(-0.225, -0.286, 0.702)
                 self.target_pub.publish(new_target)
+                self.publish_path_mode(2) # Mode 2: Depart (Z -> Rot -> XY)
                 self.current_target = new_target
                 
                 self.state = self.STATE_RETRACTING_PICK
@@ -245,28 +277,63 @@ class ManualStateMachine(Node):
         result = future.result().result
         if result.success:
            self.get_logger().info(f"Release Success: {result.message}")
+           self.is_gripped = False
            time.sleep(1.0) # Wait for release to stabilize
            self.get_logger().info("Retracting UP 400mm...")
            
            # Retract logic
            if self.current_target:
-               new_target = self.current_target
-               new_target.position.z += 0.4 # +400mm
+               new_target = self.construct_pose(-0.225, -0.286, 0.702)
                self.target_pub.publish(new_target)
+               self.publish_path_mode(2) # Mode 2: Depart (Z -> Rot -> XY)
                self.current_target = new_target
                
                self.state = self.STATE_RETRACTING_DROP
                self.arrival_time = None
+           elif self.state == self.STATE_PRE_HOME_RELEASE:
+               self.get_logger().info("Pre-Home Release Complete. Performing Home...")
+               self.send_home_goal()
+               self.state = self.STATE_HOMING
            else:
                self.state = self.STATE_PICK_READY
-               
-           self.get_logger().info(f"State -> {self.state}")
         else:
            self.get_logger().error(f"Release Failed: {result.message}")
            self.state = self.STATE_DROP_READY # Retry release?
 
+    def send_home_goal(self):
+        goal_msg = Home.Goal()
+        
+        self.get_logger().info("Sending HOME command...")
+        self._action_client_home.wait_for_server()
+        self._send_goal_future = self._action_client_home.send_goal_async(goal_msg)
+        self._send_goal_future.add_done_callback(self.home_response_callback)
+
+    def home_response_callback(self, future):
+        goal_handle = future.result()
+        if not goal_handle.accepted:
+            self.get_logger().error('Home goal rejected')
+            self.state = self.STATE_INITIALIZING # Retry?
+            return
+
+        self.get_logger().info('Home goal accepted')
+        self._get_result_future = goal_handle.get_result_async()
+        self._get_result_future.add_done_callback(self.home_result_callback)
+
+    def home_result_callback(self, future):
+        result = future.result().result
+        if result.success:
+            self.get_logger().info(f"Home Success: {result.message}")
+            time.sleep(1.0)
+            self.get_logger().info("Homing Complete. Ready.")
+            self.state = self.STATE_PICK_READY
+        else:
+            self.get_logger().error(f"Home Failed: {result.message}")
+            self.state = self.STATE_INITIALIZING # Retry?
+
     def loop(self):
         # State machine logic that runs periodically
+        self.publish_freeze(self.state != self.STATE_PICK_READY)
+        self.publish_gripped(self.is_gripped)
         
         MOVING_STATES = [
             self.STATE_MOVING_TO_PICK, 
@@ -306,44 +373,59 @@ class ManualStateMachine(Node):
         
         # 1. Initialization Handling
         if self.state == self.STATE_INITIALIZING:
+            # Throttle log
+            if int(time.time()) % 2 == 0:
+                 self.get_logger().info(f"Waiting for FRI State >= 3. Current: {self.fri_state}", throttle_duration_sec=2.0)
+            
             if self.fri_state >= 3: # Wait for commanding active/wait
-                self.get_logger().info("System Ready. Performing Initial Release...")
+                self.get_logger().info("System Ready. Performing Initial Release before Home...")
                 self.send_release_goal()
-                self.state = self.STATE_RELEASING # This will trigger release and go to PICK_READY
-                # But we need to make sure loop() doesn't immediately check for target inside RELEASING logic if not intended?
-                # Actually send_release_goal is async, the callback will set state to PICK/DROP ready.
-                # So here we set state to RELEASING to indicate "busy", 
-                # but send_release_goal callback sets next state.
+                self.state = self.STATE_PRE_HOME_RELEASE
                 return
 
-        # Check if we arrived at target using feedback check
-
+        # Total Pose Error Check
+        # We look at the target feedback (what FRI is trying to reach) vs current EE pose.
         
         if self.current_ee_pose is None or self.current_target_feedback is None:
             return
 
-        # Z-Delta check
-        # We look at the target feedback (what FRI is trying to reach) 
-        # vs current EE pose.
+        # 1. Position Error
+        p_target = np.array([self.current_target_feedback.position.x, 
+                             self.current_target_feedback.position.y, 
+                             self.current_target_feedback.position.z])
+        p_curr = np.array([self.current_ee_pose.position.x, 
+                           self.current_ee_pose.position.y, 
+                           self.current_ee_pose.position.z])
+        pos_error = np.linalg.norm(p_target - p_curr)
         
-        target_z = self.current_target_feedback.position.z
-        current_z = self.current_ee_pose.position.z
+        # 2. Orientation Error
+        q_target = self.current_target_feedback.orientation
+        q_curr = self.current_ee_pose.orientation
+        r_target = R.from_quat([q_target.x, q_target.y, q_target.z, q_target.w])
+        r_curr = R.from_quat([q_curr.x, q_curr.y, q_curr.z, q_curr.w])
+        rot_error = np.linalg.norm((r_target.inv() * r_curr).as_rotvec())
         
-        z_error = abs(target_z - current_z)
-        POSITION_TOLERANCE = 0.005 # 5mm
+        POS_TOLERANCE = 0.007 # 7mm (slightly relaxed from 5mm)
+        ROT_TOLERANCE = 0.052 # ~3 degrees (slightly relaxed from 2)
         
         # Helper for common arrival logic
         if self.state in MOVING_STATES:
-            if z_error < POSITION_TOLERANCE:
+            # Diagnostic log (throttled to 1Hz)
+            if int(time.time()) % 1 == 0:
+                self.get_logger().info(f"Moving... Error: pos={pos_error*1000:.1f}mm, rot={math.degrees(rot_error):.1f}deg", throttle_duration_sec=1.0)
+
+            if pos_error < POS_TOLERANCE and rot_error < ROT_TOLERANCE:
                 if self.arrival_time is None:
                     self.arrival_time = time.time()
-                    self.get_logger().info("Target reached (within tolerance). Waiting 1s...")
+                    self.get_logger().info(f"Target reached (pos_err={pos_error*1000:.2f}mm, rot_err={math.degrees(rot_error):.2f}deg). Waiting 1s...")
                 
                 if time.time() - self.arrival_time > 1.0:
-                    self.get_logger().info("Wait complete. Action...")
+                    self.get_logger().info("Wait complete. Triggering action.")
                     self.handle_arrival()
+                    self.arrival_time = None # Clear for next move
             else:
-                self.arrival_time = None # Reset if we drift out
+                # Reset arrival time if we drift out of tolerance
+                self.arrival_time = None
 
     def handle_arrival(self):
         # Action based on state
@@ -352,12 +434,14 @@ class ManualStateMachine(Node):
              self.send_grip_goal()
         elif self.state == self.STATE_RETRACTING_PICK:
              self.state = self.STATE_DROP_READY
+             self.publish_path_mode(0)
              self.get_logger().info("Retraction complete. Ready to Drop.")
         elif self.state == self.STATE_MOVING_TO_DROP:
              self.state = self.STATE_RELEASING
              self.send_release_goal()
         elif self.state == self.STATE_RETRACTING_DROP:
              self.state = self.STATE_PICK_READY
+             self.publish_path_mode(0) # Back to normal or idle
              self.get_logger().info("Retraction complete. Ready to Pick.")
 
 

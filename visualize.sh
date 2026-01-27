@@ -11,7 +11,11 @@ source "$DIR/install/setup.bash"
 #ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2i 
 
 
-ros2 launch zed_display_rviz2 display_zed_cam.launch.py camera_model:=zed2i
+# Launch ZED camera, robot description, and RViz with local workspace config
+ros2 launch zed_wrapper zed_camera.launch.py camera_model:=zed2i &
+ros2 launch wpg_zed robot_description.launch.py &
+rviz2 -d "$DIR/rviz/wpg_zed.rviz"
+wait # Wait for background processes on exit
 
 
 # # Find the RViz config file
