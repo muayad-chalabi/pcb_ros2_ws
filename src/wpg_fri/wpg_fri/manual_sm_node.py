@@ -75,7 +75,8 @@ class ManualStateMachine(Node):
 
 
         self.gripper_height = 0.214 # Height above point to place EE (same as fri_node default)
-        self.contact_height = 0.030 # how low the gripper drips below the surface when gripping
+        self.contact_height = 0.030 # how low the gripper drops below the surface when gripping / dropping
+        self.drop_height = 0.075 # how high the gripper stays above the surface when dropping
         
         # Check for action servers
         self.get_logger().info("Waiting for gripper action servers...")
@@ -193,7 +194,7 @@ class ManualStateMachine(Node):
             self.get_logger().info(f"Moving to DROP at: {target_point.x:.3f}, {target_point.y:.3f}, {target_point.z:.3f}")
             
             # Create pose
-            target_point.z = max(target_point.z + self.gripper_height - self.contact_height/2, self.gripper_height)
+            target_point.z = max(target_point.z + self.gripper_height - self.contact_height/2 + self.drop_height, self.gripper_height)
             target_pose = self.construct_pose(target_point.x, target_point.y, target_point.z)
             
             # Publish
@@ -297,8 +298,14 @@ class ManualStateMachine(Node):
            else:
                self.state = self.STATE_PICK_READY
         else:
-           self.get_logger().error(f"Release Failed: {result.message}")
-           self.state = self.STATE_DROP_READY # Retry release?
+            if self.state == self.STATE_PRE_HOME_RELEASE:
+                self.get_logger().info("Pre-Home Release failed. Performing Home...")
+                self.send_home_goal()
+                self.state = self.STATE_HOMING
+            else:
+                self.get_logger().error(f"Release Failed: {result.message}")
+                self.state = self.STATE_DROP_READY # Retry release?
+
 
     def send_home_goal(self):
         goal_msg = Home.Goal()
@@ -332,7 +339,7 @@ class ManualStateMachine(Node):
 
     def loop(self):
         # State machine logic that runs periodically
-        self.publish_freeze(self.state != self.STATE_PICK_READY)
+        self.publish_freeze(self.state != self.STATE_PICK_READY and self.state != self.STATE_DROP_READY)
         self.publish_gripped(self.is_gripped)
         
         MOVING_STATES = [

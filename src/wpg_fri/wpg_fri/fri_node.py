@@ -324,18 +324,18 @@ class FRINode(Node):
         # 2. Box for Camera
         marker_cam = Marker()
         marker_cam.header.stamp = stamp
-        marker_cam.header.frame_id = 'zed_left_camera_frame_optical'
+        marker_cam.header.frame_id = 'zed_camera_center'
         marker_cam.ns = "camera_box"
         marker_cam.id = 1
         marker_cam.type = Marker.CUBE
         marker_cam.action = Marker.ADD
         marker_cam.pose.orientation.w = 1.0
         marker_cam.scale.x = 0.05 # 5cm box
-        marker_cam.scale.y = 0.05
+        marker_cam.scale.y = 0.2
         marker_cam.scale.z = 0.05
         marker_cam.color.a = 1.0
         marker_cam.color.r = 0.0
-        marker_cam.color.g = 1.0 # Green
+        marker_cam.color.g = 0.0 # Green
         marker_cam.color.b = 0.0
         marker_cam.lifetime = lifetime
         marker_cam.frame_locked = True
@@ -372,7 +372,7 @@ class FRINode(Node):
         marker_gripper.id = 20
         marker_gripper.type = Marker.CUBE
         marker_gripper.action = Marker.ADD
-        marker_gripper.pose.position.z = 0.05
+        marker_gripper.pose.position.z = 0.075
         marker_gripper.pose.orientation.w = 1.0
         marker_gripper.scale.x = 0.12
         marker_gripper.scale.y = 0.048
