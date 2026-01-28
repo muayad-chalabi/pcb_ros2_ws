@@ -1,9 +1,9 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.duration import Duration
-from std_msgs.msg import String, Int8, Float32, Bool
+from std_msgs.msg import String, Int8, Float32, Bool, Float64MultiArray
 from sensor_msgs.msg import PointCloud2, JointState
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import Pose, WrenchStamped
 import pyfri as fri
 import numpy as np
 import sys
@@ -87,6 +87,14 @@ class FRINode(Node):
         # Publishers for feedback control:
         self.ee_pose_pub = self.create_publisher(Pose, '/wpg/ee_pose', 10)
         self.target_feedback_pub = self.create_publisher(Pose, '/wpg/target_feedback', 10)
+        
+        # New publisher for external torques
+        self.external_torque_pub = self.create_publisher(Float64MultiArray, '/wpg/external_torques', 10)
+        
+        # New publisher for EE wrench
+        self.ee_wrench_pub = self.create_publisher(WrenchStamped, '/wpg/ee_wrench', 10)
+        # New publisher for EE wrench original
+        self.ee_original_wrench_pub = self.create_publisher(WrenchStamped, '/wpg/ee_original_wrench', 10)
 
         # Gripped state subscription
         self.is_gripped = False
@@ -123,10 +131,15 @@ class FRINode(Node):
         self.tf_broadcaster = TransformBroadcaster(self)
         self.static_broadcaster = StaticTransformBroadcaster(self)
         self.marker_publisher = self.create_publisher(MarkerArray, '/fri_markers', 10)
+        self.torque_marker_publisher = self.create_publisher(MarkerArray, '/wpg/torque_markers', 10)
         
-        self.current_vis_position = [0.0, 0.0, 0.0]
-        self.current_vis_rpy = [0.0, 0.0, 0.0]
-        self.current_vis_q = [0.0] * 7
+        self.current_vis_wrench = [0.0] * 6
+        
+        # Real-time synchronization
+        self.state_lock = threading.Lock()
+        self.casadi_lock = threading.Lock()
+        
+        # Joint State Publisher
         
         # Joint State Publisher
         self.joint_state_pub = self.create_publisher(JointState, '/joint_states', 10)
@@ -211,21 +224,51 @@ class FRINode(Node):
     def gripped_callback(self, msg):
         self.is_gripped = msg.data
 
-    def update_visualization_state(self, position, rpy, q=None):
-        # This method is called from the FRI command loop (different thread)
-        # For simple float assignments, Python's GIL often makes it "safe enough" for visualization.
-        self.current_vis_position = position
-        self.current_vis_rpy = rpy
-        if q is not None:
-            self.current_vis_q = list(q)
+    def update_visualization_state(self, q=None, v=None, effort=None, ext_torque=None):
+        # Optimized: Just stash the latest raw data. No math here.
+        with self.state_lock:
+            if q is not None: self.current_vis_q = list(q)
+            if v is not None: self.current_vis_v = list(v)
+            if effort is not None: self.current_vis_effort = list(effort)
+            if ext_torque is not None: self.current_vis_ext_torque = list(ext_torque)
+        
         self.last_fri_update_time = self.get_clock().now()
 
     def _visualization_timer_callback(self):
-        # We always publish the last known state to keep the TF tree alive in RViz
-        # even if FRI updates are temporarily paused or the robot is stationary.
+        # Heavy data processing moved to this 20Hz background thread
             
         now = self.get_clock().now()
         stamp = now.to_msg()
+        
+        # 0. Capture snapshot
+        with self.state_lock:
+            q_curr = list(self.current_vis_q)
+            v_curr = list(self.current_vis_v)
+            effort_curr = list(self.current_vis_effort)
+            ext_torque_curr = list(self.current_vis_ext_torque)
+
+        # 1. Perform Math in background with lock
+        try:
+            with self.casadi_lock:
+                p_vis = np.array(self.client.fk_func(q_curr)).flatten()
+                rpy_vis = np.array(self.client.fk_rpy_func(q_curr)).flatten()
+                wrench_ext = np.array(self.client.wrench_func(q_curr, ext_torque_curr)).flatten()
+                
+                # Update link positions for markers
+                self.current_vis_links = {}
+                for i in range(8):
+                    link_name = f"lbr_link_{i}"
+                    p, quat = self.client.get_link_pose(link_name, q_curr)
+                    self.current_vis_links[link_name] = {'p': p, 'quat': quat}
+            
+            # Stash results
+            self.current_vis_position = list(p_vis)
+            self.current_vis_rpy = list(rpy_vis)
+            self.current_vis_wrench = list(wrench_ext)
+            
+        except Exception as e:
+            # Data might be incomplete during startup
+            return
 
         # Gather all transforms for atomic update
         transforms = []
@@ -277,7 +320,96 @@ class FRINode(Node):
         js.header.stamp = stamp
         js.name = [f'viz_joint_a{i+1}' for i in range(7)]
         js.position = [float(x) for x in self.current_vis_q]
+        js.velocity = [float(x) for x in self.current_vis_v]
+        js.effort = [float(x) for x in self.current_vis_effort]
         self.joint_state_pub.publish(js)
+
+        # 4. External Torques
+        et_msg = Float64MultiArray()
+        et_msg.data = [float(x) for x in self.current_vis_ext_torque]
+        self.external_torque_pub.publish(et_msg)
+
+        # 5. EE Wrench
+        # Note: current_vis_wrench is in lbr_link_0 axes.
+        # To show it at the EE in RViz, we use lbr_link_ee frame and rotate the vector.
+        force_glob = np.array(self.current_vis_wrench[:3])
+        torque_glob = np.array(self.current_vis_wrench[3:])
+        
+        # r_curr is the Rotation from Base to EE (global to local is inv)
+        r_curr = R.from_euler('xyz', self.current_vis_rpy)
+        force_loc = r_curr.inv().apply(force_glob)
+        torque_loc = r_curr.inv().apply(torque_glob)
+
+        wrench_msg = WrenchStamped()
+        wrench_msg.header.stamp = stamp
+        wrench_msg.header.frame_id = 'lbr_link_ee'
+        wrench_msg.wrench.force.x = float(force_loc[0])
+        wrench_msg.wrench.force.y = float(force_loc[1])
+        wrench_msg.wrench.force.z = float(force_loc[2])
+        wrench_msg.wrench.torque.x = float(torque_loc[0])
+        wrench_msg.wrench.torque.y = float(torque_loc[1])
+        wrench_msg.wrench.torque.z = float(torque_loc[2])
+        self.ee_wrench_pub.publish(wrench_msg)
+
+        wrench_msg = WrenchStamped()
+        wrench_msg.header.stamp = stamp
+        wrench_msg.header.frame_id = 'lbr_link_0'
+        
+        # Use stashed wrench values calculated in this thread
+        force_glob = np.array(self.current_vis_wrench[:3])
+        torque_glob = np.array(self.current_vis_wrench[3:])
+        
+        wrench_msg.wrench.force.x = float(force_glob[0])
+        wrench_msg.wrench.force.y = float(force_glob[1])
+        wrench_msg.wrench.force.z = float(force_glob[2])
+        wrench_msg.wrench.torque.x = float(torque_glob[0])
+        wrench_msg.wrench.torque.y = float(torque_glob[1])
+        wrench_msg.wrench.torque.z = float(torque_glob[2])
+        self.ee_original_wrench_pub.publish(wrench_msg)
+
+        # 6. Torque Visual Markers
+        torque_markers = MarkerArray()
+        # Scale for arrows: 0.1m per 10Nm
+        TORQUE_SCALE = 0.01 
+        
+        # We'll show external torques as BLUE arrows and measured torques as GREEN arrows
+        for i in range(7):
+            link_name = f"viz_link_{i+1}" # A1 is on link 1, etc.
+            
+            # External Torque Marker (Blue)
+            m_ext = Marker()
+            m_ext.header.stamp = stamp
+            m_ext.header.frame_id = link_name
+            m_ext.ns = "external_torques"
+            m_ext.id = i
+            m_ext.type = Marker.ARROW
+            m_ext.action = Marker.ADD
+            
+            val = self.current_vis_ext_torque[i]
+            
+            # Use local frame origin
+            m_ext.pose.position.x = 0.0
+            m_ext.pose.position.y = 0.0
+            m_ext.pose.position.z = 0.0
+            
+            # Scale and Direction
+            m_ext.scale.x = 0.02 # Shaft diameter
+            m_ext.scale.y = 0.04 # Head diameter
+            m_ext.scale.z = abs(val) * TORQUE_SCALE + 0.005 # Ensure some visibility
+            
+            # Point along Z-axis (standard joint axis in KUKA links)
+            m_ext.color.a = 0.8
+            m_ext.color.b = 1.0 # Blue
+            if val < 0:
+                # Flip arrow if negative torque
+                m_ext.pose.orientation.x = 1.0 
+                m_ext.pose.orientation.w = 0.0
+            else:
+                m_ext.pose.orientation.w = 1.0
+            
+            torque_markers.markers.append(m_ext)
+
+        self.torque_marker_publisher.publish(torque_markers)
 
         
         # Publish EE Pose for feedback
@@ -479,6 +611,10 @@ class FRIClient(fri.LBRClient):
         self.ik = ik
         self.node = node
         self.q = None
+        self.q_last = None
+        self.v = np.zeros(7)
+        self.effort = np.zeros(7)
+        self.ext_torque = np.zeros(7)
         
         # P-Controller gain
         self.Kp = 2.0 
@@ -494,6 +630,26 @@ class FRIClient(fri.LBRClient):
         rpy_sym = self.ik.robot.get_global_link_rpy("lbr_link_ee", q_sym)
         self.fk_rpy_func = ca.Function('fk_rpy', [q_sym], [rpy_sym])
         
+        # Link pose functions
+        self.link_pose_funcs = {}
+        for i in range(8):
+            name = f"lbr_link_{i}"
+            p = self.ik.robot.get_global_link_position(name, q_sym)
+            q = self.ik.robot.get_global_link_quaternion(name, q_sym)
+            self.link_pose_funcs[name] = ca.Function(f'fk_{name}', [q_sym], [p, q])
+
+        # Setup Wrench Estimation function (W = pseudo-inverse(J^T) * tau)
+        import casadi as ca
+        J_sym = self.ik.robot.get_global_link_geometric_jacobian("lbr_link_ee", q_sym)
+        tau_sym = ca.SX.sym('tau', 7)
+        # Wrench W: [Fx, Fy, Fz, Tx, Ty, Tz]
+        # tau = J^T * W  => W = pinv(J^T) * tau
+        # In optas/casadi, pinv is often numerically unstable near singularities.
+        # We'll use a small regularization term.
+        JT = J_sym.T
+        wrench_expr = ca.solve(JT.T @ JT + 1e-6 * ca.SX.eye(6), JT.T @ tau_sym)
+        self.wrench_func = ca.Function('wrench', [q_sym, tau_sym], [wrench_expr])
+
         # Initialization flag to track if initial pose has been set
         self.initialized = False
         self.initial_p_z = None
@@ -509,23 +665,40 @@ class FRIClient(fri.LBRClient):
         self.computed_target_z = None
         self.last_relative_pose_id = None  # Track when new relative pose arrives
 
-    def update_vis(self, q_val):
+    def get_link_pose(self, name, q_val):
+        if name in self.link_pose_funcs:
+            res = self.link_pose_funcs[name](q_val)
+            return np.array(res[0]).flatten(), np.array(res[1]).flatten()
+        return None, None
+
+    def update_vis(self, q_val, v_val=None, effort_val=None, ext_torque_val=None):
         """Helper to update visualization state from joint configuration"""
-        try:
-            p_vis = self.fk_func(q_val)
-            rpy_vis = self.fk_rpy_func(q_val)
-            self.node.update_visualization_state(
-                [float(p_vis[0]), float(p_vis[1]), float(p_vis[2])],
-                [float(rpy_vis[0]), float(rpy_vis[1]), float(rpy_vis[2])],
-                q_val
-            )
-        except Exception as e:
-            self.node.get_logger().error(f"Error updating visualization: {e}")
+        # Minimum work: just send the raw numbers. Math happens in ROS thread.
+        self.node.update_visualization_state(
+            q=q_val,
+            v=v_val if v_val is not None else self.v,
+            effort=effort_val if effort_val is not None else self.effort,
+            ext_torque=ext_torque_val if ext_torque_val is not None else self.ext_torque
+        )
 
     def monitor(self):
         # Update visualization during monitoring (keep TF alive)
         # Use measured position since we are just observing
         q_meas = self.robotState().getMeasuredJointPosition()
+        
+        # Update states
+        dt = self.robotState().getSampleTime()
+        if self.q_last is not None and dt > 0:
+            self.v = (q_meas - self.q_last) / dt
+        self.q_last = q_meas.copy()
+        
+        # Update states
+        raw_effort = self.robotState().getMeasuredTorque()
+        raw_ext_torque = self.robotState().getExternalTorque()
+        
+        self.effort = np.array(raw_effort).copy()
+        self.ext_torque = np.array(raw_ext_torque).copy()
+        
         self.update_vis(q_meas)
 
     def onStateChange(self, old_state, new_state):
@@ -546,13 +719,27 @@ class FRIClient(fri.LBRClient):
         self.q = self.robotState().getIpoJointPosition()
         self.robotCommand().setJointPosition(self.q.astype(np.float32))
         
+        # Update states
+        q_meas = self.robotState().getMeasuredJointPosition()
+        dt = self.robotState().getSampleTime()
+        if self.q_last is not None and dt > 0:
+            self.v = (q_meas - self.q_last) / dt
+        self.q_last = q_meas.copy()
+        
+        raw_effort = self.robotState().getMeasuredTorque()
+        raw_ext_torque = self.robotState().getExternalTorque()
+        self.effort = np.array(raw_effort).copy()
+        self.ext_torque = np.array(raw_ext_torque).copy()
+        
         # Update visualization during wait (keep TF alive)
         self.update_vis(self.q)
         
-        # Initialize all initial values (not just Z)
+        # Initialize all initial values with Loc
         if not hasattr(self, 'initialized') or not self.initialized:
-             p_curr = self.fk_func(self.q)
-             rpy_curr = self.fk_rpy_func(self.q)
+             with self.node.casadi_lock:
+                 p_curr = self.fk_func(self.q)
+                 rpy_curr = self.fk_rpy_func(self.q)
+             
              self.initial_x = float(p_curr[0])
              self.initial_y = float(p_curr[1])
              self.initial_p_z = float(p_curr[2])
@@ -560,216 +747,87 @@ class FRIClient(fri.LBRClient):
              self.initial_pitch = float(rpy_curr[1])
              self.initial_yaw = float(rpy_curr[2])
              
-             # Store initial rotation as Rotation object
-             # Assuming 'xyz' convention for RPY from optas
              self.initial_rotation = R.from_euler('xyz', [self.initial_roll, self.initial_pitch, self.initial_yaw])
-             
-             self.initial_pose = np.array(p_curr).flatten()  # Convert CasADi DM to numpy
+             self.initial_pose = np.array(p_curr).flatten() 
              self.initialized = True
-             self.node.get_logger().info(f"Initial pose set: x={self.initial_x:.4f}, y={self.initial_y:.4f}, z={self.initial_p_z:.4f}, roll={self.initial_roll:.4f}, pitch={self.initial_pitch:.4f}, yaw={self.initial_yaw:.4f}")
+             self.node.get_logger().info(f"Initial pose set: x={self.initial_x:.4f}, y={self.initial_y:.4f}, z={self.initial_p_z:.4f}")
 
     def command(self):
         try:
             if self.q is None:
                  self.q = self.robotState().getIpoJointPosition()
             
-            
             # Cartesian safety limits (in meters)
             cartesian_limits = {
-                "x_min": -1000.0,
-                "x_max": 1000.0,
-                "y_min": -1000.0,
-                "y_max": 1000.0,
-                "z_min": 0.215,  # 100mm minimum height
-                "z_max": 0.800   # 800mm maximum height
+                "x_min": -1.0, "x_max": 1.0,
+                "y_min": -1.0, "y_max": 1.0,
+                "z_min": 0.215, "z_max": 0.800
             }
             
-            # Get current end-effector pose (position)
-            p_curr = self.fk_func(self.q)
-            current_x = float(p_curr[0])
-            current_y = float(p_curr[1])
-            current_z = float(p_curr[2])
+            # Get current pose with lock
+            with self.node.casadi_lock:
+                p_curr = self.fk_func(self.q)
+                rpy_curr = self.fk_rpy_func(self.q)
             
-            # Get current end-effector orientation (RPY angles)
-            rpy_curr = self.fk_rpy_func(self.q)
-            current_a = float(rpy_curr[0])  # Roll
-            current_b = float(rpy_curr[1])  # Pitch
-            current_c = float(rpy_curr[2])  # Yaw
+            current_x, current_y, current_z = float(p_curr[0]), float(p_curr[1]), float(p_curr[2])
+            current_a, current_b, current_c = float(rpy_curr[0]), float(rpy_curr[1]), float(rpy_curr[2])
             
-            # Check if already initialized (should be done in waitForCommand)
-            if not hasattr(self, 'initialized') or not self.initialized:
-                # Fallback initialization if somehow skipped
-                self.initial_x = current_x
-                self.initial_y = current_y
-                self.initial_p_z = current_z
-                self.initial_pose = np.array(p_curr).flatten()  # Convert CasADi DM to numpy
-                self.initialized = True
-                self.node.get_logger().warn(f"Late initialization in command(): x={self.initial_x:.4f}, y={self.initial_y:.4f}, z={self.initial_p_z:.4f}")
-                # Skip control on first iteration - just hold current position
-                self.robotCommand().setJointPosition(self.q.astype(np.float32))
-                return
-            
-            
-            # Get target pose from subscription
-            # If no target pose received yet, hold current position
+            # Target check
             if self.node.target_pose is None:
                 self.robotCommand().setJointPosition(self.q.astype(np.float32))
                 return
             
-            # Extract target position from Pose message
-            # Check for NaN sentinel values (means "stay at current position")
             target_x_raw = self.node.target_pose.position.x
             target_y_raw = self.node.target_pose.position.y
             target_z_raw = self.node.target_pose.position.z
             
-            # If any position is NaN, stay at current position
+            # NaN Sentinel: HALT IMMEDIATELY
             if math.isnan(target_x_raw) or math.isnan(target_y_raw) or math.isnan(target_z_raw):
-                self.node.get_logger().debug('Received sentinel pose (NaN) - staying at current position')
+                # Just hold current configuration
                 self.robotCommand().setJointPosition(self.q.astype(np.float32))
                 return
             
-            # Check for relative offset mode (orientation.w = -1.0)
-            # In this mode, the position values are deltas to add to current position
-            is_relative_mode = (self.node.target_pose.orientation.w == -1.0)
+            # Absolute mode logic
+            target_x, target_y = target_x_raw, target_y_raw
+            target_z = target_z_raw if target_z_raw != 0.0 else current_z
             
-            if is_relative_mode:
-                # Create a unique ID for this pose (using the delta values as fingerprint)
-                current_pose_id = (target_x_raw, target_y_raw, target_z_raw)
-                
-                # Check if this is a NEW relative pose (different from last one)
-                if current_pose_id != self.last_relative_pose_id:
-                    # New plane detected! Compute absolute target from current position + delta
-                    self.computed_target_x = current_x + target_x_raw
-                    self.computed_target_y = current_y + target_y_raw
-                    # Z=0 means maintain current Z even in relative mode
-                    self.computed_target_z = current_z + target_z_raw if target_z_raw != 0.0 else current_z
-                    self.last_relative_pose_id = current_pose_id
-                    self.node.get_logger().info(f'New plane detected! Computed absolute target: x={self.computed_target_x:.3f}, y={self.computed_target_y:.3f}, z={self.computed_target_z:.3f}')
-                
-                # Use the cached computed target (doesn't change as robot moves)
-                target_x = self.computed_target_x
-                target_y = self.computed_target_y
-                target_z = self.computed_target_z
-            else:
-                # Absolute mode: use position directly
-                target_x = target_x_raw
-                target_y = target_y_raw
-                # Z=0 is treated as sentinel value meaning "maintain current Z"
-                target_z = target_z_raw if target_z_raw != 0.0 else current_z
-            
-            # Store original targets before clamping for limit violation check
-            original_x, original_y, original_z = target_x, target_y, target_z
-            
-            # Apply Cartesian limits
+            # Clamping
             target_x = max(min(target_x, cartesian_limits["x_max"]), cartesian_limits["x_min"])
             target_y = max(min(target_y, cartesian_limits["y_max"]), cartesian_limits["y_min"])
             target_z = max(min(target_z, cartesian_limits["z_max"]), cartesian_limits["z_min"])
             
-            # Check if limits were violated (compare clamped vs original)
-            if (target_x != original_x or target_y != original_y or target_z != original_z):
-                self.node.get_logger().warn(f"Target pose clamped to safety limits!")
-            
-            # Calculate position errors
-            error_x = target_x - current_x
-            error_y = target_y - current_y
-            error_z = target_z - current_z
-            
-            # Check if position is reached (within 2mm tolerance)
-            position_tolerance = 0.002  # 2mm
-            position_error = np.sqrt(error_x**2 + error_y**2 + error_z**2)
-            
-            # Position reached check (could be used for future feedback)
-            if position_error < position_tolerance:
-                self.node.get_logger().debug(f"Position reached: error={position_error*1000:.2f}mm")
-            
-            # Velocity Goal (P-Controller for position)
-            v_x = self.Kp * error_x
-            v_y = self.Kp * error_y
-            v_z = self.Kp * error_z
-
-            
-
-            # Orientation drift prevention is now handled by the IK solver itself
-            # via the "minimize_orientation_drift" cost term, which penalizes angular velocity.
-            # This approach is more robust than commanding explicit orientation velocities.
-            
-            # Orientation control using Rotation vectors (avoids singularities and coupling issues)
-            # Create Rotation object for current orientation
+            # Control math
+            error_x, error_y, error_z = target_x - current_x, target_y - current_y, target_z - current_z
             current_rotation = R.from_euler('xyz', [current_a, current_b, current_c])
-            
-            # Calculate error rotation: R_err = R_target * R_curr_inv
-            # This gives the rotation vector in the base frame
             error_rotation = self.initial_rotation * current_rotation.inv()
             rot_vec = error_rotation.as_rotvec()
             
-            # Apply P-control to rotation vector
-            v_a = self.Kp_angular * rot_vec[0]
-            v_b = self.Kp_angular * rot_vec[1]
-            v_c = self.Kp_angular * rot_vec[2]
+            vg = np.array([self.Kp*error_x, self.Kp*error_y, self.Kp*error_z, 
+                           self.Kp_angular*rot_vec[0], self.Kp_angular*rot_vec[1], self.Kp_angular*rot_vec[2]])
             
-            # # Set orientation velocities to zero - let IK solver handle orientation stability
-            # v_a = 0.0
-            # v_b = 0.0
-            # v_c = 0.0
+            # Velocity Clamping
+            v_max = 0.05
+            vg = np.clip(vg, -v_max, v_max)
 
+            # Update values for vis thread
+            q_meas = self.robotState().getMeasuredJointPosition()
+            dt_fri = self.robotState().getSampleTime()
+            if self.q_last is not None and dt_fri > 0:
+                self.v = (q_meas - self.q_last) / dt_fri
+            self.q_last = q_meas.copy()
+            self.effort = np.array(self.robotState().getMeasuredTorque()).copy()
+            self.ext_torque = np.array(self.robotState().getExternalTorque()).copy()
 
-            # Limit velocity for safety
-            v_max = 0.05  # 5cm/s for position
-            v_x = max(min(v_x, v_max), -v_max)
-            v_y = max(min(v_y, v_max), -v_max)
-            v_z = max(min(v_z, v_max), -v_max)
-            v_a = max(min(v_a, v_max), -v_max)
-            v_b = max(min(v_b, v_max), -v_max)
-            v_c = max(min(v_c, v_max), -v_max)
-            
-            # Velocity goal: position movement, no rotation (for now)
-            vg = np.zeros(6)
-            vg[0] = v_x  # X velocity
-            vg[1] = v_y  # Y velocity
-            vg[2] = v_z  # Z velocity
-            vg[3] = v_a  # A velocity
-            vg[4] = v_b  # B velocity
-            vg[5] = v_c  # C velocity
-
-            # Manhattan path sequencing
-            if self.node.manhattan_enabled and self.node.path_mode != 0:
-                xy_err = math.sqrt(error_x**2 + error_y**2)
-                rot_err = np.linalg.norm(rot_vec)
-                z_err = abs(error_z)
-                
-                # Tolerances for sequencing
-                XY_TOL = 0.005 # 5mm
-                ROT_TOL = 0.035 # ~2 degrees
-                Z_TOL = 0.005 # 5mm
-                
-                if self.node.path_mode == 1: # Pick/Approach Order: 1) XY, 2) Angles, 3) Z
-                    if xy_err > XY_TOL:
-                        vg[2] = 0.0 # Zero Z
-                        vg[3] = vg[4] = vg[5] = 0.0 # Zero Rot
-                    elif rot_err > ROT_TOL:
-                        vg[0] = vg[1] = vg[2] = 0.0 # Zero Translation
-                    else:
-                        vg[0] = vg[1] = 0.0 # Zero XY
-                        vg[3] = vg[4] = vg[5] = 0.0 # Zero Rot
-                
-                elif self.node.path_mode == 2: # Drop/Depart Order: 1) Z, 2) Angles, 3) XY
-                    if z_err > Z_TOL:
-                        vg[0] = vg[1] = 0.0 # Zero XY
-                        vg[3] = vg[4] = vg[5] = 0.0 # Zero Rot
-                    elif rot_err > ROT_TOL:
-                        vg[0] = vg[1] = vg[2] = 0.0 # Zero Translation
-                    else:
-                        vg[2] = 0.0 # Zero Z
-                        vg[3] = vg[4] = vg[5] = 0.0 # Zero Rot
-            
-            # Solve IK
+            # Solve IK with Lock
             dt = self.robotState().getSampleTime()
-            self.q = self.ik(self.q, vg, dt)
+            with self.node.casadi_lock:
+                self.q = self.ik(self.q, vg, dt)
             
-            # Update node's current pose for visualization (thread-safe enough for float updates)
-            self.update_vis(self.q)
-
             self.robotCommand().setJointPosition(self.q.astype(np.float32))
+            
+            # Send latest state to background thread
+            self.update_vis(self.q, self.v, self.effort, self.ext_torque)
+            
         except Exception as e:
             self.node.get_logger().error(f'Error in command(): {e}')
             self.node.get_logger().error(f'Traceback:\n{traceback.format_exc()}')

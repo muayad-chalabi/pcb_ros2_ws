@@ -2,7 +2,7 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
-from geometry_msgs.msg import PointStamped, Pose
+from geometry_msgs.msg import PointStamped, Pose, WrenchStamped
 from std_msgs.msg import Int8, Bool
 from wpg_msgs.action import Grip, Release, Home
 from tf2_ros import Buffer, TransformListener
@@ -57,6 +57,16 @@ class ManualStateMachine(Node):
         self.target_feedback_sub = self.create_subscription(Pose, '/wpg/target_feedback', self.target_feedback_callback, 10)
         self.fri_state_sub = self.create_subscription(Int8, '/wpg/fri_state', self.fri_state_callback, 10)
         
+        # Wrench subscriber for contact detection
+        self.wrench_sub = self.create_subscription(WrenchStamped, '/wpg/ee_original_wrench', self.wrench_callback, 10)
+        
+        # Parameters for Early Drop
+        self.declare_parameter('early_drop_enabled', True)
+        self.declare_parameter('force_threshold_z', 10.0) # Newtons
+        
+        self.early_drop_enabled = self.get_parameter('early_drop_enabled').value
+        self.force_threshold_z = self.get_parameter('force_threshold_z').value
+        
         self.current_ee_pose = None
         self.current_target_feedback = None
         self.fri_state = -1
@@ -106,6 +116,31 @@ class ManualStateMachine(Node):
         
     def fri_state_callback(self, msg):
         self.fri_state = msg.data
+
+    def wrench_callback(self, msg):
+        # Update param values in case they were changed via ros2 param set
+        self.early_drop_enabled = self.get_parameter('early_drop_enabled').value
+        self.force_threshold_z = self.get_parameter('force_threshold_z').value
+        
+        if not self.early_drop_enabled:
+            return
+            
+        if self.state == self.STATE_MOVING_TO_DROP:
+            # Force.z in lbr_link_0 frame (Global)
+            force_z = msg.wrench.force.z
+            
+            if force_z > self.force_threshold_z:
+                self.get_logger().info(f"CONTACT DETECTED (Fz={force_z:.2f}N > {self.force_threshold_z:.2f}N). Triggering EARLY DROP with Safe Halt!")
+                
+                # Use NaN Sentinel to halt robot immediately without jumps
+                halt_msg = Pose()
+                halt_msg.position.x = float('nan')
+                halt_msg.position.y = float('nan')
+                halt_msg.position.z = float('nan')
+                self.target_pub.publish(halt_msg)
+                
+                self.state = self.STATE_RELEASING
+                self.send_release_goal()
 
     def publish_path_mode(self, mode):
         msg = Int8()
@@ -412,8 +447,8 @@ class ManualStateMachine(Node):
         r_curr = R.from_quat([q_curr.x, q_curr.y, q_curr.z, q_curr.w])
         rot_error = np.linalg.norm((r_target.inv() * r_curr).as_rotvec())
         
-        POS_TOLERANCE = 0.007 # 7mm (slightly relaxed from 5mm)
-        ROT_TOLERANCE = 0.052 # ~3 degrees (slightly relaxed from 2)
+        POS_TOLERANCE = 0.005 # 5mm (slightly relaxed from 5mm)
+        ROT_TOLERANCE = 0.1 # ~3 degrees (slightly relaxed from 2)
         
         # Helper for common arrival logic
         if self.state in MOVING_STATES:

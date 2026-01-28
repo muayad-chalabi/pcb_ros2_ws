@@ -81,7 +81,11 @@ def generate_launch_description():
         executable='manual_sm_node',
         name='manual_sm_node',
         output='screen',
-        condition=UnlessCondition(LaunchConfiguration('enable_sm'))
+        condition=UnlessCondition(LaunchConfiguration('enable_sm')),
+        parameters=[
+            {'early_drop_enabled': True},
+            {'force_threshold_z': -20.0}
+        ]
     )
 
     # Standalone Point Cloud Freezer node
