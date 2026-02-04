@@ -42,7 +42,6 @@ class ManualStateMachine(Node):
         # Publishers
         self.target_pub = self.create_publisher(Pose, '/target_pos', 10)
         self.freeze_pub = self.create_publisher(Bool, '/wpg/freeze_cloud', 10)
-        self.path_mode_pub = self.create_publisher(Int8, '/wpg/path_mode', 10)
         self.gripped_pub = self.create_publisher(Bool, '/wpg/is_gripped', 10)
         
         # Subscribers
@@ -142,11 +141,6 @@ class ManualStateMachine(Node):
                 self.state = self.STATE_RELEASING
                 self.send_release_goal()
 
-    def publish_path_mode(self, mode):
-        msg = Int8()
-        msg.data = int(mode)
-        self.path_mode_pub.publish(msg)
-
     def publish_gripped(self, gripped):
         if gripped != self.last_gripped_state:
             self.last_gripped_state = gripped
@@ -217,7 +211,6 @@ class ManualStateMachine(Node):
             
             # Publish
             self.target_pub.publish(target_pose)
-            self.publish_path_mode(1) # Mode 1: Approach (XY -> Rot -> Z)
             self.current_target = target_pose
             self.arrival_time = None # Reset arrival timer
             
@@ -234,7 +227,6 @@ class ManualStateMachine(Node):
             
             # Publish
             self.target_pub.publish(target_pose)
-            self.publish_path_mode(1) # Mode 1: Approach (XY -> Rot -> Z)
             self.current_target = target_pose
             self.arrival_time = None # Reset arrival timer
             
@@ -275,7 +267,6 @@ class ManualStateMachine(Node):
             if self.current_target:
                 new_target = self.construct_pose(-0.225, -0.286, 0.702)
                 self.target_pub.publish(new_target)
-                self.publish_path_mode(2) # Mode 2: Depart (Z -> Rot -> XY)
                 self.current_target = new_target
                 
                 self.state = self.STATE_RETRACTING_PICK
@@ -321,7 +312,6 @@ class ManualStateMachine(Node):
            if self.current_target:
                new_target = self.construct_pose(-0.225, -0.286, 0.702)
                self.target_pub.publish(new_target)
-               self.publish_path_mode(2) # Mode 2: Depart (Z -> Rot -> XY)
                self.current_target = new_target
                
                self.state = self.STATE_RETRACTING_DROP
@@ -476,14 +466,12 @@ class ManualStateMachine(Node):
              self.send_grip_goal()
         elif self.state == self.STATE_RETRACTING_PICK:
              self.state = self.STATE_DROP_READY
-             self.publish_path_mode(0)
              self.get_logger().info("Retraction complete. Ready to Drop.")
         elif self.state == self.STATE_MOVING_TO_DROP:
              self.state = self.STATE_RELEASING
              self.send_release_goal()
         elif self.state == self.STATE_RETRACTING_DROP:
              self.state = self.STATE_PICK_READY
-             self.publish_path_mode(0) # Back to normal or idle
              self.get_logger().info("Retraction complete. Ready to Pick.")
 
 

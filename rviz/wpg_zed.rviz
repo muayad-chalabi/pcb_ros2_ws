@@ -9,7 +9,6 @@ Panels:
         - /MarkerArray1/Namespaces1
         - /MarkerArray2/Topic1
         - /MarkerArray2/Namespaces1
-        - /Wrench1
       Splitter Ratio: 0.5149006843566895
     Tree Height: 907
   - Class: rviz_common/Selection
@@ -254,36 +253,34 @@ Visualization Manager:
           Show Axes: true
           Show Names: true
           Tree:
+            lbr_link_0:
+              map_alt:
+                {}
+              viz_iiwa_base:
+                viz_link_0:
+                  viz_link_1:
+                    viz_link_2:
+                      viz_link_3:
+                        viz_link_4:
+                          viz_link_5:
+                            viz_link_6:
+                              viz_link_7:
+                                viz_tool0:
+                                  {}
             map:
               odom:
-                {}
-            zed_camera_link:
-              zed_camera_center:
-                zed_left_camera_frame:
-                  {}
-                zed_right_camera_frame:
-                  zed_right_camera_frame_optical:
-                    {}
-            zed_left_camera_frame_optical:
-              lbr_link_ee:
-                clamp_l:
-                  {}
-                clamp_r:
-                  {}
-                lbr_link_0:
-                  map_alt:
-                    {}
-                  viz_iiwa_base:
-                    viz_link_0:
-                      viz_link_1:
-                        viz_link_2:
-                          viz_link_3:
-                            viz_link_4:
-                              viz_link_5:
-                                viz_link_6:
-                                  viz_link_7:
-                                    viz_tool0:
-                                      {}
+                zed_camera_link:
+                  zed_camera_center:
+                    zed_left_camera_frame:
+                      zed_left_camera_frame_optical:
+                        lbr_link_ee:
+                          clamp_l:
+                            {}
+                          clamp_r:
+                            {}
+                    zed_right_camera_frame:
+                      zed_right_camera_frame_optical:
+                        {}
           Update Interval: 0
           Value: true
         - Alpha: 1
@@ -504,20 +501,72 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /robot_description
-      Enabled: false
+      Enabled: true
       Links:
         All Links Enabled: true
         Expand Joint Details: false
         Expand Link Details: false
         Expand Tree: false
         Link Tree Style: Links in Alphabetic Order
+        lbr_link_0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        viz_iiwa_base:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        viz_link_0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        viz_link_1:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        viz_link_2:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        viz_link_3:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        viz_link_4:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        viz_link_5:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        viz_link_6:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        viz_link_7:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        viz_tool0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
       Mass Properties:
         Inertia: false
         Mass: false
       Name: RobotArmModel
       TF Prefix: ""
       Update Interval: 0
-      Value: false
+      Value: true
       Visual Enabled: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
@@ -575,8 +624,8 @@ Visualization Manager:
         {}
       Topic:
         Depth: 5
-        Durability Policy: Volatile
-        History Policy: Keep Last
+        Durability Policy: System Default
+        History Policy: Keep All
         Reliability Policy: Reliable
         Value: /wpg/torque_markers
       Value: false
@@ -645,25 +694,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 1.6416860818862915
+      Distance: 2.0831656455993652
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.03772018849849701
-        Y: 0.09994634985923767
-        Z: -0.21245495975017548
+        X: 0.15152353048324585
+        Y: 0.05845070630311966
+        Z: -0.31919360160827637
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.5497974157333374
+      Pitch: 0.2947983145713806
       Target Frame: map
       Value: Orbit (rviz_default_plugins)
-      Yaw: 6.1176276206970215
+      Yaw: 6.072628498077393
     Saved:
       - Angle: 0
         Class: rviz_default_plugins/TopDownOrtho

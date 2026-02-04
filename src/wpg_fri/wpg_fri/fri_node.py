@@ -43,9 +43,6 @@ class FRINode(Node):
         self.declare_parameter('block_manual_control', False)
         self.block_manual_control = self.get_parameter('block_manual_control').get_parameter_value().bool_value
         
-        self.declare_parameter('manhattan', True)
-        self.manhattan_enabled = self.get_parameter('manhattan').get_parameter_value().bool_value
-        self.get_logger().info(f"Manhattan path enabled: {self.manhattan_enabled}")
         
         # Target pose subscription
         self.target_pose = None
@@ -76,13 +73,6 @@ class FRINode(Node):
         # Publisher for FRI State
         self.fri_state_pub = self.create_publisher(Int8, '/wpg/fri_state', 10)
 
-        # Manhattan path mode subscriber
-        self.path_mode = 0 # 0=Default, 1=Pick (XY->Rot->Z), 2=Drop (Z->Rot->XY)
-        self.path_mode_sub = self.create_subscription(
-            Int8,
-            '/wpg/path_mode',
-            self.path_mode_callback,
-            10)
 
         # Publishers for feedback control:
         self.ee_pose_pub = self.create_publisher(Pose, '/wpg/ee_pose', 10)
@@ -182,8 +172,6 @@ class FRINode(Node):
         
         self.static_broadcaster.sendTransform([t_cam, t_world, t_viz])
 
-    def path_mode_callback(self, msg):
-        self.path_mode = msg.data
 
     def width_callback(self, msg):
         self.gripper_width = msg.data
@@ -333,7 +321,7 @@ class FRINode(Node):
         # Note: current_vis_wrench is in lbr_link_0 axes.
         # To show it at the EE in RViz, we use lbr_link_ee frame and rotate the vector.
         force_glob = np.array(self.current_vis_wrench[:3])
-        torque_glob = np.array(self.current_vis_wrench[3:])
+        torque_glob = np.array(self.current_vis_wrench[3:]) * 0
         
         # r_curr is the Rotation from Base to EE (global to local is inv)
         r_curr = R.from_euler('xyz', self.current_vis_rpy)
