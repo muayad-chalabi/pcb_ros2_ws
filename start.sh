@@ -32,6 +32,7 @@ echo "Launching: Gripper Driver, State Machine, and FRI Node"
 # Check for "manual" argument
 ENABLE_SM="true"
 MANHATTAN="true"
+CONTROLLER_TYPE="p_controller"
 
 # Argument parsing
 for arg in "$@"; do
@@ -39,14 +40,21 @@ for arg in "$@"; do
         ENABLE_SM="false"
     elif [ "$arg" == "no-manhattan" ]; then
         MANHATTAN="false"
+    elif [ "$arg" == "p_controller" ]; then
+        CONTROLLER_TYPE="p_controller"
+    elif [ "$arg" == "impedance_controller" ]; then
+        CONTROLLER_TYPE="impedance_controller"
+    elif [[ "$arg" == "controller="* ]]; then
+        CONTROLLER_TYPE="${arg#*=}"
     elif [ "$arg" == "help" ] || [ "$arg" == "-h" ]; then
-        echo "Usage: ./start.sh [manual] [no-manhattan]"
+        echo "Usage: ./start.sh [manual] [no-manhattan] [controller_type]"
         echo "  manual: Disable automated sequence, enable click-to-move State Machine"
         echo "  no-manhattan: Disable one-axis-at-a-time movement"
+        echo "  p_controller / impedance_controller: Select controller type"
         exit 0
     else
         echo "Unknown argument: $arg"
-        echo "Valid arguments: manual, no-manhattan, help"
+        echo "Valid arguments: manual, no-manhattan, p_controller, impedance_controller, help"
         exit 1
     fi
 done
@@ -64,5 +72,7 @@ else
     echo "Manhattan path DISABLED"
 fi
 
+echo "Controller Type: $CONTROLLER_TYPE"
+
 # Launch the system
-ros2 launch wpg_control system.launch.py enable_sm:=$ENABLE_SM manhattan:=$MANHATTAN
+ros2 launch wpg_control system.launch.py enable_sm:=$ENABLE_SM manhattan:=$MANHATTAN controller_type:=$CONTROLLER_TYPE

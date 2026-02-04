@@ -44,6 +44,12 @@ def generate_launch_description():
         default_value='true',
         description='Enable Manhattan path sequencing (one axis at a time)'
     )
+    
+    controller_type_arg = DeclareLaunchArgument(
+        'controller_type',
+        default_value='p_controller',
+        description='Type of controller to use (p_controller, impedance_controller)'
+    )
 
     from launch.conditions import IfCondition
     from launch.substitutions import PythonExpression
@@ -69,7 +75,8 @@ def generate_launch_description():
             # - In Auto mode, wpg_control State Machine controls it.
             # - In Manual mode, the new Manual State Machine controls it.
             {'block_manual_control': True},
-            {'manhattan': LaunchConfiguration('manhattan')}
+            {'manhattan': LaunchConfiguration('manhattan')},
+            {'controller_type': LaunchConfiguration('controller_type')}
         ]
     )
 
@@ -101,6 +108,7 @@ def generate_launch_description():
         port_arg,
         enable_sm_arg,
         manhattan_arg,
+        controller_type_arg,
         driver_launch,
         state_machine_node,
         manual_sm_node,

@@ -24,6 +24,7 @@ import json
 # Import local modules
 from wpg_fri.ik import IK
 from wpg_fri.robot import load_robot
+from wpg_fri.controllers import create_controller
 
 class FRINode(Node):
     def __init__(self):
@@ -42,6 +43,28 @@ class FRINode(Node):
 
         self.declare_parameter('block_manual_control', False)
         self.block_manual_control = self.get_parameter('block_manual_control').get_parameter_value().bool_value
+        
+        # Controller Parameters
+        self.declare_parameter('controller_type', 'p_controller')
+        self.controller_type = self.get_parameter('controller_type').get_parameter_value().string_value
+        
+        self.declare_parameter('Kp', 2.0)
+        self.Kp = self.get_parameter('Kp').get_parameter_value().double_value
+        
+        self.declare_parameter('Kp_angular', 0.5)
+        self.Kp_angular = self.get_parameter('Kp_angular').get_parameter_value().double_value
+
+        self.declare_parameter('stiffness', 100.0)
+        self.stiffness = self.get_parameter('stiffness').get_parameter_value().double_value
+        
+        self.declare_parameter('damping', 10.0)
+        self.damping = self.get_parameter('damping').get_parameter_value().double_value
+        
+        self.declare_parameter('stiffness_angular', 20.0)
+        self.stiffness_angular = self.get_parameter('stiffness_angular').get_parameter_value().double_value
+        
+        self.declare_parameter('damping_angular', 2.0)
+        self.damping_angular = self.get_parameter('damping_angular').get_parameter_value().double_value
         
         
         # Target pose subscription
@@ -101,7 +124,16 @@ class FRINode(Node):
         # Initialize IK and Client
         self.get_logger().info(f'Initializing FRI Client for LBR Med {self.lbr_ver}...')
         self.ik = IK(self.lbr_ver)
-        self.client = FRIClient(self.ik, self)
+        self.get_logger().info(f'Initializing FRI Client for LBR Med {self.lbr_ver}...')
+        self.ik = IK(self.lbr_ver)
+        self.client = FRIClient(self.ik, self, 
+                              controller_type=self.controller_type, 
+                              Kp=self.Kp, 
+                              Kp_angular=self.Kp_angular,
+                              stiffness=self.stiffness,
+                              damping=self.damping,
+                              stiffness_angular=self.stiffness_angular,
+                              damping_angular=self.damping_angular)
         self.app = fri.ClientApplication(self.client)
         
         self.get_logger().info('Connecting to FRI...')
@@ -594,7 +626,8 @@ class FRINode(Node):
             self.get_logger().info('FRI loop thread ending')
 
 class FRIClient(fri.LBRClient):
-    def __init__(self, ik, node):
+    def __init__(self, ik, node, controller_type='p_controller', Kp=2.0, Kp_angular=0.5, 
+                 stiffness=100.0, damping=10.0, stiffness_angular=20.0, damping_angular=2.0):
         super().__init__()
         self.ik = ik
         self.node = node
@@ -604,9 +637,15 @@ class FRIClient(fri.LBRClient):
         self.effort = np.zeros(7)
         self.ext_torque = np.zeros(7)
         
-        # P-Controller gain
-        self.Kp = 2.0 
-        self.Kp_angular = 0.5
+        # Initialize Controller
+        self.node.get_logger().info(f"Creating controller: {controller_type} with Kp={Kp}, Kp_angular={Kp_angular}")
+        try:
+            self.controller = create_controller(controller_type, Kp=Kp, Kp_angular=Kp_angular,
+                                              stiffness=stiffness, damping=damping,
+                                              stiffness_angular=stiffness_angular, damping_angular=damping_angular)
+        except Exception as e:
+            self.node.get_logger().error(f"Failed to create controller: {e}")
+            raise e
         
         # Setup FK functions using CasADi
         import casadi as ca
@@ -779,23 +818,34 @@ class FRIClient(fri.LBRClient):
             target_x, target_y = target_x_raw, target_y_raw
             target_z = target_z_raw if target_z_raw != 0.0 else current_z
             
-            # Clamping
-            target_x = max(min(target_x, cartesian_limits["x_max"]), cartesian_limits["x_min"])
-            target_y = max(min(target_y, cartesian_limits["y_max"]), cartesian_limits["y_min"])
-            target_z = max(min(target_z, cartesian_limits["z_max"]), cartesian_limits["z_min"])
+            # Construct State Dictionaries for Controller
+            current_pose = {
+                'position': np.array([current_x, current_y, current_z]),
+                'orientation': R.from_euler('xyz', [current_a, current_b, current_c])
+            }
             
-            # Control math
-            error_x, error_y, error_z = target_x - current_x, target_y - current_y, target_z - current_z
-            current_rotation = R.from_euler('xyz', [current_a, current_b, current_c])
-            error_rotation = self.initial_rotation * current_rotation.inv()
-            rot_vec = error_rotation.as_rotvec()
+            target_pose = {
+                'position': np.array([target_x, target_y, target_z]),
+                'orientation': self.initial_rotation # Maintaining legacy behavior of tracking initial orientation
+            }
             
-            vg = np.array([self.Kp*error_x, self.Kp*error_y, self.Kp*error_z, 
-                           self.Kp_angular*rot_vec[0], self.Kp_angular*rot_vec[1], self.Kp_angular*rot_vec[2]])
+            # Compute Wrench for Controller (needed for Impedance)
+            # Use lock to access CasADi function thread-safely if needed (though we're in command loop)
+            # Actually, calculate it here:
+            raw_ext_torque = self.robotState().getExternalTorque()
+            ext_torque_np = np.array(raw_ext_torque)
             
-            # Velocity Clamping
-            v_max = 0.05
-            vg = np.clip(vg, -v_max, v_max)
+            # W = pinv(J.T) * tau_ext
+            # Note: wrench_func implementation in __init__ was: wrench = solve(JT*J + eps, JT * tau)
+            # This returns wrench in BASE frame
+            with self.node.casadi_lock:
+                 wrench_res = self.wrench_func(self.q, ext_torque_np)
+            
+            wrench = np.array(wrench_res).flatten() # [Fx, Fy, Fz, Tx, Ty, Tz]
+            
+            # Compute Command via Controller
+            dt = self.robotState().getSampleTime()
+            vg = self.controller.compute_command(current_pose, target_pose, self.q, dt, wrench=wrench)
 
             # Update values for vis thread
             q_meas = self.robotState().getMeasuredJointPosition()
