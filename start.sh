@@ -30,8 +30,8 @@ echo "Launching: Gripper Driver, State Machine, and FRI Node"
 
 
 # Check for "manual" argument
-ENABLE_SM="true"
-MANHATTAN="true"
+ENABLE_SM="false"
+MANHATTAN="false"
 
 # Argument parsing
 for arg in "$@"; do

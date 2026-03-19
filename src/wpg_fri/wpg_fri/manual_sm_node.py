@@ -85,7 +85,7 @@ class ManualStateMachine(Node):
 
         self.gripper_height = 0.214 # Height above point to place EE (same as fri_node default)
         self.contact_height = 0.030 # how low the gripper drops below the surface when gripping / dropping
-        self.drop_height = 0.075 # how high the gripper stays above the surface when dropping
+        self.drop_height = 0.000 # how high the gripper stays above the surface when dropping
         
         # Check for action servers
         self.get_logger().info("Waiting for gripper action servers...")
